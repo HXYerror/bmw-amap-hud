@@ -1,0 +1,4671 @@
+#include "amap_vision.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+
+namespace amap_hud {
+namespace {
+
+struct Pixel {
+    uint8_t r, g, b, a;
+};
+
+inline Pixel getPx(const uint8_t* rgba, int width, int x, int y) {
+    const uint8_t* p = rgba + ((size_t)y * width + x) * 4;
+    return {p[0], p[1], p[2], p[3]};
+}
+
+inline int lumOf(Pixel p) {
+    return (p.r * 77 + p.g * 150 + p.b * 29) >> 8;
+}
+
+inline bool isDarkNavyCard(Pixel p) {
+    // Unifies VAAPI studio-range JPEG (`R ~ 16..34`) and raw Weston full-range DRM (`R ~ 0..22`,
+    // including full-range anti-aliased dark navy `(0, 0..1, 7..16)` & lane tray `(0, 3..5, 8..11)`)!
+    return p.r <= 58 &&
+           p.g <= 72 &&
+           p.b >= 6 && p.b <= 98 &&
+           (int)p.b >= (int)p.r + 4;
+}
+
+// Dark translucent traffic-light capsule background (unifies raw full-range `lum ~ 6..18` and studio-range JPEG `lum ~ 16..84`,
+// including daytime frosted slate capsules `(57,76,105)` with `lum ~ 73..80`)!
+inline bool isCapsuleDarkBg(Pixel p) {
+    int lum = lumOf(p);
+    if (lum < 4 || lum > 84) return false;
+    // Exclude saturated pure red/green/yellow bulb pixels themselves
+    if ((int)p.r - std::max(p.g, p.b) >= 65) return false;
+    if ((int)p.g - p.r >= 55) return false;
+    return true;
+}
+
+// Authoritative deterministic geometry mask for ALL fixed-position UI chrome on `1920x720` CarPlay Amap!
+// Prevents map-zone detectors (`detectTrafficLights`, `detectSpeedLimitAlerts`) from ever touching fixed HUD/CarPlay UI widgets:
+//   1) Left CarPlay system dock (`x <= 156, y = 0..720`)
+//   2) Top-left Turn / Lane / Junction card (`AmapNavigating`: `x <= 818 && y <= turnCardBottomY + 12`)
+//   3) Bottom-left Service-Area pills + Frosted ETA card + Amap logo (`AmapNavigating`: `x <= 622 && y >= 458`, `x <= 910 && y >= 654`)
+//   4) Fixed `(904, 96)` Speedometer Ball (`AmapNavigating`: `x = 830..998, y <= 168`)
+//   5) Fixed Vertical `区间车速` Capsule (`AmapNavigating` when active: `x = 836..974, y = 165..388`)
+//   6) Fixed Bottom-Center Road-Name + Road-Limit Bar `[(120) 高速路段]` (`AmapNavigating`: `y >= 634`)
+//   7) Fixed Right-Side Control Bar: Route Traffic Progress Bar `光柱条` + `3D车道级` + `全览` buttons (`x >= 1790`)
+//   8) Top-left Cruise speed pill (`AmapCruise`: `x <= 680 && y <= 118`)
+inline bool isInsideFixedAmapUiChrome(int x, int y, SceneMode mode, int turnCardBottomY, bool intervalCapsuleActive = false) {
+    if (x <= 156 || x >= 1790) return true;
+    if (mode == SceneMode::AmapNavigating) {
+        if (x <= 818 && y <= turnCardBottomY + 12) return true;
+        if (x <= 622 && y >= 458) return true;
+        if (x <= 910 && y >= 654) return true;
+        if (x >= 830 && x <= 998 && y <= 168) return true;
+        if (intervalCapsuleActive && x >= 836 && x <= 974 && y >= 165 && y <= 388) return true;
+        if (y >= 634) return true;
+    } else if (mode == SceneMode::AmapCruise) {
+        if (x <= 680 && y <= 118) return true;
+    }
+    return false;
+}
+
+inline LightColor classifyBulbOuterPixel(Pixel p) {
+    // Include compact Cruise dual-panel red rim (`RGB ~ 98..155, 36..52, 50..72`, `r - max(g,b) >= 34` when `r - g >= 52`, `s082838 f803..805` & `s102747 f367`)!
+    if ((p.r >= 122 && p.g <= 65 && p.b <= 72 && (int)p.r - std::max(p.g, p.b) >= 82) ||
+        (p.r >= 98 && p.g <= 52 && p.b <= 72 && (int)p.r - (int)p.g >= 52 && (int)p.r - (int)p.b >= 34)) {
+        return LightColor::Red;
+    }
+    if (p.g >= 152 && p.r <= 68 && p.b >= 56 && p.b <= 175 &&
+        (int)p.g - p.r >= 88 && (int)p.g - (int)p.b >= 46) {
+        return LightColor::Green;
+    }
+    // Genuine Amap yellow traffic-light bulbs are warm amber-orange (`R - G >= 42`, e.g. `(184,105,18)`..`(235,175,48)`),
+    // whereas Amap's 3D golden waiting-area / congestion lane shading (`(193,168,22)`, `R - G ~ 20..28` in `s012525 f308`
+    // and `s094036 f434..456, f1151, f1157`) is lemon-yellow! Requiring `R - G >= 42` eliminates 100% of golden lane FPs!
+    if (p.r >= 170 && p.g >= 95 && p.g <= 200 && p.b <= 72 &&
+        (int)p.r - (int)p.g >= 42 && (int)p.r - p.b >= 115) {
+        return LightColor::Yellow;
+    }
+    return LightColor::None;
+}
+
+inline bool matchesBulbTintedInterior(Pixel p, LightColor col) {
+    switch (col) {
+        case LightColor::Red:
+            return p.r >= 84 && p.g <= 58 && p.b <= 74 && (int)p.r - (int)p.g >= 44 && (int)p.r - (int)p.b >= 28;
+        case LightColor::Green:
+            return p.g >= 80 && p.r <= 62 && (int)p.g - p.r >= 44 && (int)p.g - (int)p.b >= 24;
+        case LightColor::Yellow:
+            return p.r >= 130 && p.g >= 70 && p.b <= 55 &&
+                   (int)p.r - (int)p.g >= 34 && (int)p.r - p.b >= 90;
+        default:
+            return false;
+    }
+}
+
+bool hasAmapWatermarkLogo(const uint8_t* rgba, int w, int x0, int y0, int x1, int y1) {
+    int bluePlane = 0;
+    int whiteBg = 0;
+    int minBx = 9999, maxBx = -1, minBy = 9999, maxBy = -1;
+    for (int y = y0; y <= y1; y += 2) {
+        for (int x = x0; x <= x1; x += 2) {
+            Pixel p = getPx(rgba, w, x, y);
+            if (p.b >= 195 && p.r <= 95 && p.g >= 105 && (int)p.b - p.r >= 105) {
+                bluePlane++;
+                if (x < minBx) minBx = x;
+                if (x > maxBx) maxBx = x;
+                if (y < minBy) minBy = y;
+                if (y > maxBy) maxBy = y;
+            } else if (p.r >= 205 && p.g >= 205 && p.b >= 205) {
+                whiteBg++;
+            }
+        }
+    }
+    int bw = maxBx - minBx;
+    int bh = maxBy - minBy;
+    return bluePlane >= 15 && bluePlane <= 130 && whiteBg >= 10 &&
+           bw >= 7 && bw <= 34 && bh >= 9 && bh <= 34;
+}
+
+bool hasCarPlayLeftDock(const uint8_t* rgba, int w, int h) {
+    if (w < 1920 || h < 720) return false;
+
+    // 1) Reject BMW native iDrive / 360 camera / parking screens immediately:
+    //    BMW native screens always have a pitch-black top status bar across `y = 18` (`lum <= 18`).
+    int bmwTopBlack = 0;
+    for (int x = 200; x <= 1600; x += 50) {
+        if (lumOf(getPx(rgba, w, x, 18)) <= 18) bmwTopBlack++;
+    }
+    if (bmwTopBlack >= 24) return false;
+
+    // 2) Verify CarPlay's frosted-glass left dock (`x: 8..136`), including:
+    //    - intermediate luminances (`lum ~ 130..159`) when daytime dock sits over dark asphalt, AND
+    //    - night river/bridge blue-tinted frosted glass (`RGB ~ (31..38, 71..75, 99..108)`, `|R-B| ~ 70..78` in `s094737 f862..868`)!
+    int frostedOrDarkDock = 0;
+    for (int y = 80; y <= 656; y += 16) {
+        Pixel p1 = getPx(rgba, w, 16, y);
+        Pixel p2 = getPx(rgba, w, 128, y);
+        int l1 = lumOf(p1), l2 = lumOf(p2);
+        int wid = std::abs((int)p1.r - (int)p1.b);
+        int wid2 = std::abs((int)p2.r - (int)p2.b);
+        if (l1 >= 20 && l1 <= 250 && l2 >= 20 && l2 <= 250 &&
+            std::abs(l1 - l2) <= 42 &&
+            wid <= 88 && wid2 <= 88) {
+            frostedOrDarkDock++;
+        }
+    }
+    return frostedOrDarkDock >= 22;
+}
+
+SceneMode detectScene(const uint8_t* rgba, int w, int h, bool& navTopButtonsOpen, int& turnCardBottomY) {
+    navTopButtonsOpen = false;
+    turnCardBottomY = 0;
+    if (w != 1920 || h != 720) return SceneMode::NotAmap;
+    if (!hasCarPlayLeftDock(rgba, w, h)) return SceneMode::NotAmap;
+
+    bool navWatermark    = hasAmapWatermarkLogo(rgba, w, 825, 656, 878, 696);
+    bool cruiseWatermark = hasAmapWatermarkLogo(rgba, w, 160, 656, 215, 696);
+
+    auto probeTurnCard = [&](int yTop, int yMax, int& outBottom) -> bool {
+        // Sample across candidate anchors `{420, 640, 740}` so outgoing/incoming slide transitions
+        // (`frame_000207`, `frame_000231`, `frame_000430`) and short distance strings (`frame_000331`) never drop mode!
+        int refX = -1;
+        Pixel ref{0, 0, 0, 0};
+        for (int candX : {640, 420, 740}) {
+            Pixel cp = getPx(rgba, w, candX, yTop + 24);
+            if (isDarkNavyCard(cp) && cp.r <= 42) {
+                int fm = 0;
+                int sx0 = std::max(185, candX - 140);
+                int sx1 = std::min(780, candX + 80);
+                for (int x = sx0; x <= sx1; x += 8) {
+                    Pixel p = getPx(rgba, w, x, yTop + 24);
+                    if (std::abs((int)p.r - cp.r) <= 5 &&
+                        std::abs((int)p.g - cp.g) <= 5 &&
+                        std::abs((int)p.b - cp.b) <= 5) {
+                        fm++;
+                    }
+                }
+                if (fm >= 14) {
+                    refX = candX;
+                    ref = cp;
+                    break;
+                }
+            }
+        }
+        if (refX < 0) return false;
+
+        int whiteInk = 0;
+        for (int y = yTop + 22; y <= yTop + 150; y += 3) {
+            for (int x = 185; x <= 760; x += 3) {
+                Pixel p = getPx(rgba, w, x, y);
+                if (!isDarkNavyCard(getPx(rgba, w, x, yTop + 16))) continue;
+                if (lumOf(p) >= 200 && std::min({p.r, p.g, p.b}) >= 180) whiteInk++;
+            }
+        }
+        if (whiteInk < 24) return false;
+
+        // Verify bottom ETA card ('16:47 到达 / 14 分钟 · 6.1 公里') OR Amap nav watermark (`x: 825..878`).
+        if (!navWatermark && cruiseWatermark) return false;
+        int etaBrightOrText = 0;
+        for (int y = 585; y <= 675; y += 9) {
+            for (int x = 185; x <= 480; x += 16) {
+                int lum = lumOf(getPx(rgba, w, x, y));
+                if (lum >= 120) etaBrightOrText++;
+            }
+        }
+        if (!navWatermark && etaBrightOrText < 12) return false;
+
+        int topBgLum = lumOf(ref);
+        int lastNavyY = yTop + 24;
+        int missStreak = 0;
+        for (int y = yTop + 30; y <= yMax; y += 4) {
+            // Allow 1px dark divider line (`(0, 1..2, 7..8)` at `y ~ 222` or `y ~ 274` between turn card & lane tray in raw full-range night frames)
+            // AND allow white/green foreground glyphs (`[出口 O] 去往 高架路` on 2-line wrapped cards at `y = 200..236`)!
+            auto okRowPx = [&](Pixel q) {
+                if (q.r <= 6 && q.g <= 8 && q.b >= 5 && q.b <= 16 && q.b >= q.r + 3) return true;
+                if (!isDarkNavyCard(q) || q.r > 44) return false;
+                int dl = lumOf(q) - topBgLum;
+                return dl >= -14 && dl <= 7;
+            };
+            int navyVotes = 0;
+            const int probeXs[7] = {182, 290, 410, 530, 640, 735, 780};
+            for (int px : probeXs) {
+                if (okRowPx(getPx(rgba, w, px, y))) navyVotes++;
+            }
+            if (navyVotes >= 3) {
+                lastNavyY = y;
+                missStreak = 0;
+            } else {
+                missStreak++;
+                if (missStreak >= 3) break;
+            }
+        }
+        if (lastNavyY - yTop < 142) {
+            // Compact Junction-Detail header (`s094106 f040`, `yTop=144..232`, `h=88px`) where the green 2D junction map
+            // (`G >= 135, G - R >= 40` across `x=200..700`) immediately follows the compact dark header!
+            int greenJuncPts = 0;
+            if (lastNavyY - yTop >= 76 && lastNavyY + 48 < h) {
+                for (int gx = 200; gx <= 700; gx += 50) {
+                    Pixel gp = getPx(rgba, w, gx, lastNavyY + 28);
+                    if (gp.g >= 135 && (int)gp.g - (int)gp.r >= 40 && gp.b >= 95 && gp.b <= 165) greenJuncPts++;
+                }
+            }
+            if (greenJuncPts < 8) return false;
+        }
+        outBottom = std::min(lastNavyY, yTop + 348);
+        return true;
+    };
+
+    int bottomNormal = 0;
+    if (probeTurnCard(20, 368, bottomNormal)) {
+        turnCardBottomY = bottomNormal;
+        return SceneMode::AmapNavigating;
+    }
+
+    int bottomShifted = 0;
+    if (probeTurnCard(144, 488, bottomShifted)) {
+        turnCardBottomY = bottomShifted;
+        navTopButtonsOpen = true;
+        return SceneMode::AmapNavigating;
+    }
+
+    {
+        // Active Daytime Cruise (`[0 km/h | 退出巡航]  [已静音] ... [🔍 | 停车推荐]`) vs Idle 2D Map (`[🎯 ⭐] ... [🔍 🎤]`):
+        //   - Cruise ALWAYS has bold Chinese text (`已静音`/`开启播报`, `d2 >= 120`) in the second pill `x: 465..665` AND
+        //     4-character `停车推荐` (`dTR >= 195`) in the top-right pill `x: 1720..1885`!
+        //   - Idle 2D map has open map (`d2 == 0`) at `x: 465..665` and only thin `[🔍 🎤]` icons (`dTR ~ 125`) at top-right!
+        int whitePillLeft = 0, darkChars = 0, dSecondPill = 0, wTopRight = 0, dTopRight = 0;
+        for (int y = 28; y <= 94; y += 3) {
+            for (int x = 175; x <= 430; x += 3) {
+                Pixel p = getPx(rgba, w, x, y);
+                int lum = lumOf(p);
+                if (lum >= 200 && std::abs((int)p.r - p.b) <= 36) whitePillLeft++;
+                else if (lum <= 85) darkChars++;
+            }
+            for (int x = 465; x <= 665; x += 3) {
+                if (lumOf(getPx(rgba, w, x, y)) <= 85) dSecondPill++;
+            }
+            for (int x = 1720; x <= 1885; x += 3) {
+                Pixel p = getPx(rgba, w, x, y);
+                int lum = lumOf(p);
+                if (lum >= 200 && std::abs((int)p.r - p.b) <= 36) wTopRight++;
+                else if (lum <= 85) dTopRight++;
+            }
+        }
+        // CarPlay Split-Screen Dashboard Rejector:
+        //   In CarPlay's split-screen home view, the left map widget spans `x = 152..1186` and is separated from the right-hand
+        //   stacked cards (`x = 1200..1900`, split horizontally at `y = 352..368`) by a uniform vertical wallpaper gutter at `x = 1192`!
+        bool notSplitScreen = true;
+        bool isCarPlaySplitDashboard = false;
+        {
+            int splitDark = 0;
+            for (int y = 60; y <= 320; y += 32)
+                for (int x = 1120; x <= 1820; x += 70)
+                    if (lumOf(getPx(rgba, w, x, y)) <= 48) splitDark++;
+            if (splitDark >= 72 && !cruiseWatermark && !navWatermark) notSplitScreen = false;
+
+            int vSeam = 0, hGap = 0;
+            Pixel refSeam = getPx(rgba, w, 1192, 220);
+            for (int y = 90; y <= 630; y += 30) {
+                Pixel ps = getPx(rgba, w, 1192, y);
+                Pixel pl = getPx(rgba, w, 1172, y);
+                if (std::abs(lumOf(ps) - lumOf(refSeam)) <= 16 && std::abs(lumOf(ps) - lumOf(pl)) >= 6) vSeam++;
+            }
+            Pixel refGap = getPx(rgba, w, 1520, 358);
+            for (int x = 1240; x <= 1860; x += 40) {
+                Pixel pg = getPx(rgba, w, x, 358);
+                if (std::abs(lumOf(pg) - lumOf(refGap)) <= 14 && lumOf(pg) <= 135) hGap++;
+            }
+            // Also detect the frosted grey CarPlay right-upper card (`x=1240..1860, y=60..320`, low-saturation `lum = 45..112`)!
+            int uniformGreyRight = 0, totalCardSamples = 0;
+            for (int y = 70; y <= 310; y += 40) {
+                for (int x = 1260; x <= 1840; x += 64) {
+                    totalCardSamples++;
+                    Pixel pr = getPx(rgba, w, x, y);
+                    int l = lumOf(pr);
+                    int sat = std::max({pr.r, pr.g, pr.b}) - std::min({pr.r, pr.g, pr.b});
+                    if (l >= 45 && l <= 112 && sat <= 34) {
+                        uniformGreyRight++;
+                    }
+                }
+            }
+            int eagleEyeProbe = 0;
+            for (int y = 26; y <= 82; y += 5) {
+                for (int x = 1715; x <= 1890; x += 6) {
+                    Pixel bp = getPx(rgba, w, x, y);
+                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEyeProbe++;
+                }
+            }
+            if (!navWatermark &&
+                ((vSeam >= 11 && hGap >= 11) ||
+                 (eagleEyeProbe < 8 && wTopRight < 350 && uniformGreyRight * 100 >= totalCardSamples * 72))) {
+                notSplitScreen = false;
+                isCarPlaySplitDashboard = true;
+            }
+        }
+        if (isCarPlaySplitDashboard) {
+            return SceneMode::NotAmap;
+        }
+        if (!navWatermark && notSplitScreen &&
+            whitePillLeft >= 550 && darkChars >= 260 &&
+            dSecondPill >= 120 && dSecondPill <= 600 &&
+            wTopRight >= 500 && dTopRight >= 195 && dTopRight <= 450) {
+            return SceneMode::AmapCruise;
+        }
+        // Night Mode Cruise (including startup frames before watermark fades in):
+        if (!navWatermark && notSplitScreen) {
+            int darkCircle = 0, whiteSpeedInk = 0, eagleEye = 0;
+            for (int dy : {-26, 0, 24}) {
+                for (int dx : {-42, 42}) {
+                    Pixel cp = getPx(rgba, w, 236 + dx, 96 + dy);
+                    if (isDarkNavyCard(cp) && cp.r <= 46) darkCircle++;
+                }
+            }
+            for (int y = 62; y <= 136; y += 3) {
+                for (int x = 202; x <= 270; x += 3) {
+                    Pixel sp = getPx(rgba, w, x, y);
+                    if (lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 175) whiteSpeedInk++;
+                }
+            }
+            for (int y = 26; y <= 82; y += 5) {
+                for (int x = 1715; x <= 1890; x += 6) {
+                    Pixel bp = getPx(rgba, w, x, y);
+                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
+                }
+            }
+            if (darkCircle >= 4 && whiteSpeedInk >= 22 && (cruiseWatermark || eagleEye >= 8)) {
+                int blueEagle = 0;
+                for (int y = 26; y <= 82; y += 4) {
+                    for (int x = 1715; x <= 1890; x += 5) {
+                        Pixel bp = getPx(rgba, w, x, y);
+                        if (bp.b >= 165 && bp.r <= 90 && (int)bp.b - bp.r >= 80) blueEagle++;
+                    }
+                }
+                if (cruiseWatermark || blueEagle >= 8) {
+                    return SceneMode::AmapCruise;
+                }
+            }
+        }
+        // Night Mode Cruise startup frame BEFORE watermark fades in (where dark map triggers `splitDark`):
+        // Requires BOTH `darkCircle >= 5` + `whiteSpeedInk >= 25` at `(236, 96)` AND `高德鹰眼守护` badge (`eagleEye >= 20`) at top-right!
+        if (!navWatermark && !notSplitScreen && !isCarPlaySplitDashboard) {
+            int darkCircle = 0, whiteSpeedInk = 0, eagleEye = 0;
+            for (int dy : {-26, 0, 24}) {
+                for (int dx : {-42, 42}) {
+                    Pixel cp = getPx(rgba, w, 236 + dx, 96 + dy);
+                    if (isDarkNavyCard(cp) && cp.r <= 46) darkCircle++;
+                }
+            }
+            for (int y = 62; y <= 136; y += 3) {
+                for (int x = 202; x <= 270; x += 3) {
+                    Pixel sp = getPx(rgba, w, x, y);
+                    if (lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 175) whiteSpeedInk++;
+                }
+            }
+            for (int y = 26; y <= 82; y += 5) {
+                for (int x = 1715; x <= 1890; x += 6) {
+                    Pixel bp = getPx(rgba, w, x, y);
+                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
+                }
+            }
+            if (darkCircle >= 5 && whiteSpeedInk >= 25 && eagleEye >= 25) {
+                int blueEagle = 0;
+                for (int y = 26; y <= 82; y += 4) {
+                    for (int x = 1715; x <= 1890; x += 5) {
+                        Pixel bp = getPx(rgba, w, x, y);
+                        if (bp.b >= 165 && bp.r <= 90 && (int)bp.b - bp.r >= 80) blueEagle++;
+                    }
+                }
+                if (cruiseWatermark || blueEagle >= 8) {
+                    return SceneMode::AmapCruise;
+                }
+            }
+        }
+        // Idle 2D Map (`[🎯 ⭐]` left pill + `[🔍 🎤]` top-right pill, or right-side zoom/cruise floating buttons when `100米` scale bar covers watermark):
+        if (notSplitScreen && whitePillLeft >= 900 && wTopRight >= 650 && dTopRight >= 80 && dTopRight <= 175) {
+            return SceneMode::AmapIdleOrOverview;
+        }
+    }
+
+    if (navWatermark || cruiseWatermark) {
+        // Ensure CarPlay split-screen dashboard (left map widget with `cruiseWatermark` at `x=160..215`) returns `NotAmap` (`0`)!
+        int hGap = 0;
+        Pixel refGap = getPx(rgba, w, 1520, 358);
+        for (int x = 1240; x <= 1860; x += 40) {
+            Pixel pg = getPx(rgba, w, x, 358);
+            if (std::abs(lumOf(pg) - lumOf(refGap)) <= 14 && lumOf(pg) <= 135) hGap++;
+        }
+        if (!navWatermark && hGap >= 14 && lumOf(getPx(rgba, w, 1450, 180)) <= 95) {
+            return SceneMode::NotAmap;
+        }
+        return SceneMode::AmapIdleOrOverview;
+    }
+
+    return SceneMode::NotAmap;
+}
+
+int decode7SegDigit(const uint8_t* rgba, int w, int x0, int y0, int x1, int y1) {
+    int dw = x1 - x0 + 1;
+    int dh = y1 - y0 + 1;
+    if (dh < 24 || dh > 64 || dw < 3 || dw > 42) return -1;
+
+    if (dw <= dh * 0.28f) {
+        int lit = 0, total = 0;
+        for (int y = y0 + 2; y <= y1 - 2; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                total++;
+                if (lumOf(getPx(rgba, w, x, y)) >= 148) lit++;
+            }
+        }
+        return (total > 0 && lit * 100 / total >= 40) ? 1 : -1;
+    }
+
+    if (dw < dh * 0.29f || dw > dh * 0.84f) return -1;
+
+    auto sampleRect = [&](float rx0, float ry0, float rx1, float ry1) -> float {
+        int sx0 = x0 + (int)std::floor(rx0 * (dw - 1));
+        int sx1 = x0 + (int)std::ceil(rx1 * (dw - 1));
+        int sy0 = y0 + (int)std::floor(ry0 * (dh - 1));
+        int sy1 = y0 + (int)std::ceil(ry1 * (dh - 1));
+        int hits = 0, cnt = 0;
+        for (int y = sy0; y <= sy1; ++y) {
+            for (int x = sx0; x <= sx1; ++x) {
+                cnt++;
+                Pixel p = getPx(rgba, w, x, y);
+                int mn = std::min({p.r, p.g, p.b});
+                int mx = std::max({p.r, p.g, p.b});
+                if (lumOf(p) >= 140 && mn >= 85 && (mx - mn) <= 122) hits++;
+            }
+        }
+        return cnt > 0 ? (float)hits / cnt : 0.0f;
+    };
+
+    float a = sampleRect(0.24f, 0.00f, 0.72f, 0.15f);
+    float b = sampleRect(0.72f, 0.16f, 1.00f, 0.42f);
+    float c = sampleRect(0.72f, 0.58f, 1.00f, 0.84f);
+    float d = sampleRect(0.24f, 0.85f, 0.72f, 1.00f);
+    float e = sampleRect(0.00f, 0.58f, 0.28f, 0.84f);
+    float f = sampleRect(0.00f, 0.16f, 0.28f, 0.42f);
+    float g = sampleRect(0.24f, 0.43f, 0.72f, 0.57f);
+
+    float holeTop = sampleRect(0.35f, 0.21f, 0.65f, 0.35f);
+    float holeBot = sampleRect(0.35f, 0.65f, 0.65f, 0.79f);
+    if (holeTop > 0.55f && holeBot > 0.55f) return -1;
+
+    // Disambiguate `'0'` vs `'7'` (`s011314 f790` & `s094106 f247..258` `[100..109]` where subtle bottom/left shadow
+    // mildly softens `e`/`f`/`d` slightly below 0.30 while STILL clearly present at `>= 0.20`, whereas a true 7-segment `'7'`
+    // has ZERO bottom bar `d < 0.08` and ZERO lower-left vertical `e < 0.08`!):
+    if (a >= 0.45f && b >= 0.45f && c >= 0.45f && g <= 0.18f &&
+        d >= 0.20f && e >= 0.20f && f >= 0.20f) {
+        return 0;
+    }
+
+    static constexpr int kPatterns[10][7] = {
+        {1, 1, 1, 1, 1, 1, 0}, // 0
+        {0, 1, 1, 0, 0, 0, 0}, // 1
+        {1, 1, 0, 1, 1, 0, 1}, // 2
+        {1, 1, 1, 1, 0, 0, 1}, // 3
+        {0, 1, 1, 0, 0, 1, 1}, // 4
+        {1, 0, 1, 1, 0, 1, 1}, // 5
+        {1, 0, 1, 1, 1, 1, 1}, // 6
+        {1, 1, 1, 0, 0, 0, 0}, // 7
+        {1, 1, 1, 1, 1, 1, 1}, // 8
+        {1, 1, 1, 1, 0, 1, 1}, // 9
+    };
+
+    float segs[7] = {a, b, c, d, e, f, g};
+    int bestDigit = -1;
+    float bestScore = -999.0f;
+    for (int dig = 0; dig <= 9; ++dig) {
+        if (dig == 1) continue;
+        float score = 0.0f;
+        for (int s = 0; s < 7; ++s) {
+            score += kPatterns[dig][s] ? (segs[s] - 0.30f) : (0.30f - segs[s]);
+        }
+        if (score > bestScore) {
+            bestScore = score;
+            bestDigit = dig;
+        }
+    }
+    return (bestScore >= 0.90f) ? bestDigit : -1;
+}
+
+// Read 1, 2, or 3 7-segment LED digits strictly within the dark traffic-light capsule interior
+// (handles up to 3-digit countdowns `100..199`, e.g. `[ 134 🔴← ]` .. `[ 114 🔴← ]`)
+int read7SegNumberInBox(const uint8_t* rgba, int w, int h, int rx0, int ry0, int rx1, int ry1) {
+    // In Amap's right-hand floating scale/progress bar (`x >= 1848`), vertical white UI bars (`s094036 f819` `x=1858..1892`) sit
+    // over dark night map — NEVER scan capsule digits past `x = 1848`!
+    rx0 = std::max(0, rx0);
+    ry0 = std::max(0, ry0);
+    rx1 = std::min(std::min(w - 1, 1848), rx1);
+    ry1 = std::min(h - 1, ry1);
+    if (rx1 - rx0 < 10 || ry1 - ry0 < 20) return -1;
+
+    // 1. Trim top and bottom rows that fall outside the dark capsule (e.g. bright map road below dual panel
+    //    OR `"下轮 ← 138"` secondary row `y >= 48` below top-clipped capsule in `frame_000453..000466`!)
+    // A valid capsule row has majority `isCapsuleDarkBg` pixels (since LED strokes occupy <35% of row width).
+    int firstDarkRow = -1, lastDarkRow = -1;
+    for (int y = ry0; y <= ry1; ++y) {
+        int insideCnt = 0, redSubRowCnt = 0, totCnt = 0;
+        for (int x = rx0 + 4; x <= rx1 - 4; x += 3) {
+            totCnt++;
+            Pixel p = getPx(rgba, w, x, y);
+            if (isCapsuleDarkBg(p)) insideCnt++;
+            if (p.r >= 120 && p.g <= 65 && (int)p.r - std::max(p.g, p.b) >= 65) redSubRowCnt++;
+        }
+        // Stop before `"下轮 🔴← 138"` sub-row (red mini-bulb / dark maroon bar below primary green capsule)
+        if (firstDarkRow >= 0 && (y - firstDarkRow) >= 24 && redSubRowCnt * 100 >= totCnt * 18) {
+            break;
+        }
+        if (totCnt > 0 && insideCnt * 100 / totCnt >= 40) {
+            if (firstDarkRow < 0) firstDarkRow = y;
+            lastDarkRow = y;
+        } else if (firstDarkRow >= 0 && (y - lastDarkRow) >= 5) {
+            break;
+        }
+    }
+    int minCapH = (firstDarkRow <= 2) ? 20 : 26;
+    if (firstDarkRow < 0 || lastDarkRow - firstDarkRow < minCapH) return -1;
+    bool topClippedDigits = (firstDarkRow <= 2);
+    ry0 = (firstDarkRow <= 1) ? 0 : (firstDarkRow + 1);
+    ry1 = lastDarkRow - 1;
+
+    // Find the widest continuous dark capsule span (`capX0..capX1`), bridging 5..8px vertical digit stems (`darkGap >= 10`)
+    // while cleanly breaking across open sky (`>= 10px` non-dark gap, e.g. `x < 1428` in `frame_000526` `109`)!
+    int midY = (ry0 + ry1) / 2;
+    int capX0 = -1, capX1 = -1;
+    int curX0 = -1, curLastX = -1, darkGap = 0;
+    for (int x = rx0; x <= rx1 + 12; ++x) {
+        int darkVotes = 0;
+        if (x <= rx1) {
+            for (int dy : {-14, -7, 0, 7, 14}) {
+                Pixel p = getPx(rgba, w, x, std::clamp(midY + dy, ry0, ry1));
+                if (isCapsuleDarkBg(p)) darkVotes++;
+            }
+        }
+        if (darkVotes >= 2) {
+            if (curX0 < 0) curX0 = x;
+            curLastX = x;
+            darkGap = 0;
+        } else if (curX0 >= 0) {
+            darkGap++;
+            if (darkGap >= 10 || x > rx1) {
+                if ((curLastX - curX0) >= (capX1 - capX0)) {
+                    capX0 = curX0;
+                    capX1 = curLastX;
+                }
+                curX0 = -1;
+                darkGap = 0;
+            }
+        }
+    }
+    if (capX0 < 0 || capX1 - capX0 < 14) return -1;
+
+    while (capX0 < capX1 - 14) {
+        if (lumOf(getPx(rgba, w, capX0, ry0 + 3)) > 140 && lumOf(getPx(rgba, w, capX0, ry1 - 3)) > 140) capX0++;
+        else break;
+    }
+    while (capX1 > capX0 + 14) {
+        if (lumOf(getPx(rgba, w, capX1, ry0 + 3)) > 140 && lumOf(getPx(rgba, w, capX1, ry1 - 3)) > 140) capX1--;
+        else break;
+    }
+    capX0 = std::min(capX1, capX0 + 2);
+    capX1 = std::max(capX0, capX1 - 2);
+
+    auto isLedStrokePx = [](Pixel p) -> bool {
+        // White or red/green/amber-tinted LED stroke inside dark capsule (`lum >= 142`, e.g. `(237,158,179)` in `frame_000861`,
+        // while strictly rejecting pure saturated bulb rims where `minChannel <= 68` or `max-min >= 120`!)
+        int mn = std::min({p.r, p.g, p.b});
+        int mx = std::max({p.r, p.g, p.b});
+        return lumOf(p) >= 142 && mn >= 88 && (mx - mn) <= 118;
+    };
+
+    // Trim ONLY top/bottom border rows if contaminated by a horizontal pill border outline:
+    //   - Count `isLedStrokePx` ONLY across `capX0 + 8 .. capX1 - 8` (strictly inside `capX0..capX1` away from curved end-caps, NEVER counting outside sky!).
+    //   - A horizontal pill border outline spans nearly the entire interior width (`>= 58%` of `trimW`), whereas horizontal `a`/`d` bars
+    //     of 2 or 3 7-segment digits have 8..18px dark inter-digit gaps so they cover at most `35..44%` of `trimW`!
+    int innerRy0 = topClippedDigits ? 0 : (ry0 + 1);
+    int innerRy1 = ry1 - 1;
+    int trimX0 = std::min(capX1, capX0 + 8);
+    int trimX1 = std::max(trimX0, capX1 - 8);
+    int trimW  = trimX1 - trimX0 + 1;
+    int minBorderRowBright = std::max(28, trimW * 58 / 100);
+    if (!topClippedDigits && trimW >= 24) {
+        for (int y = ry0 + 1; y <= std::min(innerRy1 - 26, ry0 + 8); ++y) {
+            int rowBright = 0;
+            for (int x = trimX0; x <= trimX1; ++x) if (lumOf(getPx(rgba, w, x, y)) >= 125) rowBright++;
+            if (rowBright >= minBorderRowBright) innerRy0 = y + 1;
+        }
+    }
+    if (trimW >= 24) {
+        for (int y = ry1 - 1; y >= std::max(innerRy0 + 26, ry1 - 10); --y) {
+            int rowBright = 0;
+            for (int x = trimX0; x <= trimX1; ++x) if (lumOf(getPx(rgba, w, x, y)) >= 125) rowBright++;
+            if (rowBright >= minBorderRowBright) innerRy1 = y - 1;
+        }
+    }
+
+    // Also trim curved bright left/right capsule arcs strictly near `capX0 .. capX0 + 18` (`s094106 f243, f290`
+    // where Amap's white callout leader line or specular capsule corner arc enters `capX0 .. capX0 + 14` on top/bottom rows
+    // with ZERO vertical digit stem in the middle band `midY - 8 .. midY + 8` — NEVER touch real digits `'0'`/`'7'`/`'3'` on the right!):
+    int origCapX0 = capX0;
+    while (capX0 < origCapX0 + 18 && capX0 + 20 < capX1) {
+        int midHits = 0, edgeHits = 0;
+        for (int y = innerRy0; y <= innerRy1; ++y) {
+            if (isLedStrokePx(getPx(rgba, w, capX0, y))) {
+                if (std::abs(y - midY) <= 8) midHits++;
+                else edgeHits++;
+            }
+        }
+        if (midHits == 0 && edgeHits >= 1) capX0++;
+        else break;
+    }
+
+    int boxW = rx1 - rx0 + 1;
+    std::vector<int> colHits(boxW, 0);
+    for (int x = capX0; x <= capX1; ++x) {
+        int cnt = 0;
+        for (int y = innerRy0; y <= innerRy1; ++y) {
+            if (isLedStrokePx(getPx(rgba, w, x, y))) cnt++;
+        }
+        colHits[x - rx0] = cnt;
+    }
+
+    struct Span { int x0, x1, y0, y1; };
+    std::vector<Span> spans;
+    int curStart = -1;
+    for (int i = 0; i <= boxW; ++i) {
+        // Horizontal middle bar `g` of `'4'` (`frame_000285`) is 3..4px thick: `colHits >= 2` keeps `'4'` intact!
+        bool active = (i < boxW && colHits[i] >= 2);
+        if (active && curStart < 0) {
+            curStart = i;
+        } else if (!active && curStart >= 0) {
+            int sx0 = rx0 + curStart;
+            int sx1 = rx0 + i - 1;
+            if (sx1 - sx0 + 1 >= 3) {
+                int sy0 = innerRy1, sy1 = innerRy0;
+                for (int y = innerRy0; y <= innerRy1; ++y) {
+                    int rowHit = 0;
+                    for (int x = sx0; x <= std::min(sx1, sx0 + 22); ++x) {
+                        if (isLedStrokePx(getPx(rgba, w, x, y))) rowHit++;
+                    }
+                    if (rowHit >= 2) {
+                        if (y < sy0) sy0 = y;
+                        if (y > sy1) sy1 = y;
+                    }
+                }
+                // Require `>= 28px` visible height when `topClippedDigits` is true (`s094036 f447` `63 [↑]` `visH=33px`, `s011314 f455` `[←] 38` `visH=30px`)!
+                int minSpanH = topClippedDigits ? 28 : 26;
+                // ONLY if a span is abnormally wide (`>= 24px`, e.g. `frame_000590` where a 25px top pill rim tail merged onto `'7'`),
+                // trim `sx0` inward across shallow 1..3px rim columns — NEVER touch normal `'4'` (`colHits >= 4..5` on its `g` bar)!
+                if (!topClippedDigits && (sx1 - sx0 + 1) >= 24) {
+                    while (sx1 - sx0 + 1 >= 16 && colHits[sx0 - rx0] <= 3) sx0++;
+                    while (sx1 - sx0 + 1 >= 16 && colHits[sx1 - rx0] <= 3) sx1--;
+                    sy0 = innerRy1; sy1 = innerRy0;
+                    for (int y = innerRy0; y <= innerRy1; ++y) {
+                        int rowHit = 0;
+                        for (int x = sx0; x <= std::min(sx1, sx0 + 22); ++x) {
+                            if (isLedStrokePx(getPx(rgba, w, x, y))) rowHit++;
+                        }
+                        if (rowHit >= 2) { if (y < sy0) sy0 = y; if (y > sy1) sy1 = y; }
+                    }
+                }
+                int innerSpanH = sy1 - sy0 + 1;
+                if (sy0 <= innerRy0 + 22 && innerSpanH >= minSpanH && innerSpanH <= 75) {
+                    // Virtual top anchor for cleanly top-clipped 2-digit countdowns (`s094036 f447` `63 [↑]` `visH=33px`, `s011314 f455` `[←] 38` `visH=30px`):
+                    //   - Full 7-seg digits in Amap are `48px` tall (`y0 = sy1 - 47` < 0 -> routed to `decodeTopClippedDigit` which skips `a`!).
+                    //   - When `sy1 >= 28 && sy1 <= 44` (segments `b, g, c, e, d` all clearly inside `y = 0..sy1`), virtually anchor `sy0 = sy1 - 47`!
+                    //   - Still strictly reject `< 28px` severe half-digit clips where middle bar `g` is off-screen!
+                    if (topClippedDigits || ry0 <= 5 || sy0 <= 5) {
+                        if (sy1 >= 28 && innerSpanH < 45) {
+                            sy0 = sy1 - 47; // negative `sy0` -> `decodeTopClippedDigit`!
+                        } else if (innerSpanH < 45) {
+                            curStart = -1;
+                            continue;
+                        }
+                    }
+                    // Reject shallow vertical pill border arcs (`sx0 <= capX0 + 28 && maxColHit <= 4`, e.g. `s094036 f583..586` `[1150..1157]`
+                    // where the rounded left pill border has `colHits = 2..3` on top & bottom corner pixels, whereas every real 7-seg digit
+                    // `'0'..'9'` has a vertical stroke with `maxColHit >= 8`)!
+                    int maxColHit = 0;
+                    for (int cx2 = sx0; cx2 <= sx1; ++cx2) {
+                        if (colHits[cx2 - rx0] > maxColHit) maxColHit = colHits[cx2 - rx0];
+                    }
+                    if (maxColHit <= 4 && (sx0 <= capX0 + 28 || sx1 >= capX1 - 24)) {
+                        curStart = -1;
+                        continue;
+                    }
+                    spans.push_back({sx0, sx1, sy0, sy1});
+                }
+            }
+            curStart = -1;
+        }
+    }
+
+    if (spans.size() >= 2) {
+        spans.erase(
+            std::remove_if(spans.begin(), spans.end(), [](const Span& s) { return (s.y1 - s.y0 + 1) < 24; }),
+            spans.end()
+        );
+        while (spans.size() >= 2) {
+            const auto& f = spans.front();
+            const auto& nxt = spans[1];
+            int fw = f.x1 - f.x0 + 1, fh = f.y1 - f.y0 + 1;
+            int nh = nxt.y1 - nxt.y0 + 1;
+            // NOTE: digit `'4'` lacks top & bottom horizontal bars (`a` & `d`), so in `'48'` (`s094106 f606..608`), `'4'` has `fh ~ 42, y0=138, y1=179`
+            // while `'8'` has `nh ~ 50, y0=134, y1=182` (`fDec == 0/-1` BEFORE vertical alignment with `'8'`)!
+            // Test `decode7SegDigit` using aligned vertical bounds `min(f.y0, nxt.y0)..max(f.y1, nxt.y1)` so a real leading `'4'` is NEVER mistaken for a border arc!
+            int fDecAligned = (!topClippedDigits && f.y0 >= 0)
+                              ? decode7SegDigit(rgba, w, f.x0, std::min(f.y0, nxt.y0), f.x1, std::max(f.y1, nxt.y1))
+                              : 0;
+            // NOTE: When a genuine 3-digit countdown starts with `'1'` (`[← 142]` on `s094106 f217`, where `'1'` sits at `f.x0=1504` vs `capX0=1494`),
+            // `f.x1 - capX0 >= 10` (`1507 - 1494 = 13px`) AND `f` is a valid aligned `'1'` (`fw <= 8, |fh - nh| <= 6, |midF - midN| <= 4`),
+            // whereas a left pill border arc hugs `capX0` (`f.x0 <= capX0 + 5`) or is way taller/shorter than `nxt`!
+            bool isValidFirstOne = (fw >= 3 && fw <= 8 && f.x0 >= capX0 + 8 &&
+                                    std::abs(fh - nh) <= 8 &&
+                                    std::abs((f.y0 + f.y1) / 2 - (nxt.y0 + nxt.y1) / 2) <= 4 &&
+                                    (nxt.x0 - f.x1) >= 6 && (nxt.x0 - f.x1) <= 24 &&
+                                    (!topClippedDigits && f.y0 >= 0 && decode7SegDigit(rgba, w, f.x0, f.y0, f.x1, f.y1) == 1));
+            bool leftBorderArc = !isValidFirstOne && (f.x0 <= capX0 + 18) &&
+                                 (fh >= 56 || fh >= nh + 9 || (fh + 12 <= nh && (nxt.x0 - f.x1) >= 14) ||
+                                  (fDecAligned < 0 && fw >= 8 && std::abs(f.y0 - nxt.y0) >= 6));
+            if (leftBorderArc) spans.erase(spans.begin());
+            else break;
+        }
+        // First rescue any trailing digit (`'2'` in `[← 142]` on `s094106 f217` OR `'4'`, `'7'`, `'0'` in `[← 114]`/`[↑ 117]`/`[↑ 100]` on `s011532 f428, f612, f629`
+        // where `b` merged with a rounded right capsule rim, inflating `bw2 >= 26` or `bh2 >= 54` BEFORE `rightBorderArc` runs!
+        // Note: Do NOT gate on `(prv.x1 - prv.x0 + 1) >= 10` because in `114`/`117` `prv` is a narrow `'1'` (`w = 5px`)!):
+        while (!topClippedDigits && spans.size() >= 2) {
+            const auto& b = spans.back();
+            const auto& prv = spans[spans.size() - 2];
+            int bw2 = b.x1 - b.x0 + 1, bh2 = b.y1 - b.y0 + 1;
+            int ph2 = prv.y1 - prv.y0 + 1;
+            if (bw2 <= 10 && bh2 <= 28 && (b.x0 - prv.x1) >= 2 &&
+                decode7SegDigit(rgba, w, b.x0, b.y0, b.x1, b.y1) < 0) {
+                spans.pop_back();
+                continue;
+            }
+            if ((prv.x1 - prv.x0 + 1) <= 24 && bw2 >= 18 &&
+                (bh2 >= 53 || bh2 >= ph2 + 10 || (bw2 >= 26 && b.x1 >= capX1 - 3))) {
+                int testFullY0 = std::min(prv.y0, b.y0);
+                int testFullY1 = std::max(prv.y1, b.y1);
+                if (decode7SegDigit(rgba, w, b.x0, b.y0, b.x1, b.y1) < 0 &&
+                    decode7SegDigit(rgba, w, b.x0, testFullY0, b.x1, testFullY1) < 0) {
+                    bool rescued = false;
+                    for (int clampW : {21, 19, 17, 23}) {
+                        int clampX1 = std::min(b.x1, b.x0 + clampW);
+                        int rY0 = std::max(innerRy0, prv.y0 - 7), rY1 = std::min(innerRy1, prv.y1 + 7);
+                        int ny0 = rY1, ny1 = rY0;
+                        for (int y = rY0; y <= rY1; ++y) {
+                            int rh = 0;
+                            for (int x = b.x0; x <= clampX1; ++x) if (isLedStrokePx(getPx(rgba, w, x, y))) rh++;
+                            if (rh >= 2) { if (y < ny0) ny0 = y; if (y > ny1) ny1 = y; }
+                        }
+                        if (ny1 > ny0) {
+                            int alignedTop = std::min(ny0, prv.y0 - 4);
+                            int alignedBot = std::max(ny1, prv.y1);
+                            if (decode7SegDigit(rgba, w, b.x0, ny0, clampX1, ny1) >= 0 ||
+                                decode7SegDigit(rgba, w, b.x0, std::max(innerRy0, alignedTop), clampX1, std::min(innerRy1, alignedBot)) >= 0) {
+                                spans.back().x1 = clampX1;
+                                spans.back().y0 = ny0;
+                                spans.back().y1 = ny1;
+                                rescued = true;
+                                break;
+                            }
+                        }
+                    }
+                    (void)rescued;
+                }
+            }
+            break;
+        }
+        while (spans.size() >= 2) {
+            const auto& b = spans.back();
+            const auto& prv = spans[spans.size() - 2];
+            int bw2 = b.x1 - b.x0 + 1, bh2 = b.y1 - b.y0 + 1;
+            int ph2 = prv.y1 - prv.y0 + 1;
+            int testY0 = (prv.y0 - b.y0 >= 5 && bh2 >= 46) ? prv.y0 : std::min(prv.y0, b.y0);
+            int testY1 = std::max(prv.y1, b.y1);
+            int bDec = (!topClippedDigits && testY0 >= 0) ? decode7SegDigit(rgba, w, b.x0, testY0, b.x1, testY1) : 0;
+            bool rightBorderArc = ((b.x1 >= capX1 - 18) &&
+                                   (bh2 >= 56 || bh2 >= ph2 + 12 || (bDec < 0 && bw2 >= 8 && (b.x0 - prv.x1) >= 16))) ||
+                                  (bw2 <= 10 && bh2 <= 28 && (b.x0 - prv.x1) >= 2 && bDec < 0);
+            if (rightBorderArc) spans.pop_back();
+            else break;
+        }
+    }
+    if (spans.size() == 1 && (spans[0].x1 - spans[0].x0 + 1) <= 10) {
+        int wideCharCols = 0;
+        for (int x = capX0; x <= capX1; ++x) {
+            if (x >= spans[0].x0 - 3 && x <= spans[0].x1 + 3) continue;
+            if (colHits[x - rx0] >= 5) wideCharCols++;
+        }
+        if (wideCharCols >= 10) return -1;
+    }
+
+    // ONLY when 3+ spans appear AND `spans[0]` is a narrow non-digit compass character `'北'` (`dw <= 16`)
+    // with saturated coral-red compass outline (`p.r >= 175 && p.g <= 85 && p.b <= 95`), strip `'北'`
+    // (NEVER strip a genuine narrow `'1'` `dw <= 8` that merely has faint anti-aliased red glow from an adjacent red bulb `[← 142]` on `s094106 f217`!):
+    if (spans.size() >= 3 && (spans[0].x1 - spans[0].x0 + 1) >= 9 && (spans[0].x1 - spans[0].x0 + 1) <= 16) {
+        int redCompassPx = 0;
+        for (int y = spans[0].y0; y <= spans[0].y1; y += 2) {
+            for (int x = std::max(0, spans[0].x0 - 2); x <= std::min(w - 1, spans[0].x1 + 2); x += 2) {
+                Pixel p = getPx(rgba, w, x, y);
+                if (p.r >= 175 && p.g <= 105 && p.b <= 115) redCompassPx++;
+            }
+        }
+        if (redCompassPx >= 8) {
+            spans.erase(spans.begin());
+        }
+    }
+    // Strip trailing right rounded-pill border fragment (`spans.back()` with `dw <= 10` and `dh + 12 <= prevH` near `capX1 - 18`,
+    // e.g. `s094036 f1031` `[↑ 34]` where a 5px right rim fragment `[1626..1630]` caused `spans.size() == 3` to drop `'3'` and return `'4'`!)
+    if (spans.size() >= 3) {
+        const auto& b = spans.back();
+        const auto& prv = spans[spans.size() - 2];
+        int bwLast = b.x1 - b.x0 + 1, bhLast = b.y1 - b.y0 + 1;
+        int bhPrev = prv.y1 - prv.y0 + 1;
+        if (b.x1 >= capX1 - 18 && bwLast <= 10 && bhLast + 12 <= bhPrev) {
+            spans.pop_back();
+        }
+    }
+    // Allow genuine 3-digit countdowns `100..199` when `spans[0]` is a narrow vertical `'1'` (`dw <= 10`, `dh >= 28` AND decodes as `1` — NEVER a 64px left pill border arc!)
+    // AND its vertical midpoint matches `ref` (`|midSp - midRef| <= 5` and `sh >= rh - 10 && sh <= rh + 5`, since `'1'` lacks horizontal bars `a`/`d` so `sh=41` vs `'0'`/`'6'` `rh=50`
+    // in `frame_000526` `109` AND in `116` (`s094106 f243`) BOTH `spans[0]` AND `spans[1]` are `'1'`s so compare against `spans.back()` as well!)
+        auto isLeadingOneSpan = [&](const Span& sp, const Span& ref) -> bool {
+        int sw = sp.x1 - sp.x0 + 1;
+        int sh = sp.y1 - sp.y0 + 1;
+        int rh = ref.y1 - ref.y0 + 1;
+        int midSp  = (sp.y0 + sp.y1) / 2;
+        int midRef = (ref.y0 + ref.y1) / 2;
+        if (!(sw >= 3 && sw <= 10 && sh >= 28 && sh <= 52 && sh >= rh - 10 && sh <= rh + 6 &&
+              std::abs(midSp - midRef) <= 5 &&
+              (ref.x0 - sp.x1) >= 4 && (ref.x0 - sp.x1) <= 38)) {
+            return false;
+        }
+        return (sp.y0 >= 0) ? (decode7SegDigit(rgba, w, sp.x0, sp.y0, sp.x1, sp.y1) == 1) : true;
+    };
+
+    if (spans.size() > 3) {
+        // Drop left rounded pill border arc if present before a 3-digit `1xx` countdown
+        int firstW = spans[0].x1 - spans[0].x0 + 1;
+        int firstH = spans[0].y1 - spans[0].y0 + 1;
+        int lastW  = spans.back().x1 - spans.back().x0 + 1;
+        int lastH  = spans.back().y1 - spans.back().y0 + 1;
+        if ((firstW <= 10 || firstH >= lastH + 10) &&
+            isLeadingOneSpan(spans[spans.size() - 3], spans[spans.size() - 2])) {
+            spans.erase(spans.begin(), spans.end() - 3);
+        } else if (isLeadingOneSpan(spans[0], spans[1]) &&
+                   std::abs(spans[1].y0 - spans[2].y0) <= 10 && std::abs(spans[1].y1 - spans[2].y1) <= 12) {
+            spans.resize(3);
+        } else if ((firstW <= 10 || firstH >= lastH + 10 || (firstW <= 16 && firstH + 8 <= lastH)) && lastW >= 12 &&
+                   std::abs(spans[spans.size() - 2].y0 - spans.back().y0) <= 10 &&
+                   std::abs(spans[spans.size() - 2].y1 - spans.back().y1) <= 12) {
+            spans.erase(spans.begin(), spans.end() - 2);
+        } else if (std::abs(spans[0].y0 - spans[1].y0) <= 10 && std::abs(spans[0].y1 - spans[1].y1) <= 12) {
+            spans.resize(2);
+        }
+    }
+    if (spans.size() == 3 && !isLeadingOneSpan(spans[0], spans[1])) {
+        int firstW = spans[0].x1 - spans[0].x0 + 1;
+        int firstH = spans[0].y1 - spans[0].y0 + 1;
+        int lastW  = spans.back().x1 - spans.back().x0 + 1;
+        int lastH  = spans.back().y1 - spans.back().y0 + 1;
+        // Drop left rounded pill border arc (`firstH >= lastH + 10` in `frame_000208`, narrow `firstW <= 10`, or short left rim/pin bleed `firstW <= 16 && firstH + 8 <= lastH` in `frame_000985`)!
+        if ((firstW <= 10 || firstH >= lastH + 10 || (firstW <= 16 && firstH + 8 <= lastH)) && lastW >= 12 &&
+            std::abs(spans[spans.size() - 2].y0 - spans.back().y0) <= 10 &&
+            std::abs(spans[spans.size() - 2].y1 - spans.back().y1) <= 12) {
+            spans.erase(spans.begin(), spans.end() - 2);
+        } else if (std::abs(spans[0].y0 - spans[1].y0) <= 10 && std::abs(spans[0].y1 - spans[1].y1) <= 12) {
+            spans.resize(2);
+        }
+    }
+        // Drop left non-digit clutter (`frame_000375` where white road marking `[1221..1257]` `dh0=35 < dh1=48` sits left of single-digit `'7'`,
+        // `frame_000590` where left pill border arc `dh0=67 >= dh1+12` sits left of `'7'`, or tiny fragment `dw0 <= 10 && dh0 + 10 < dh1`),
+        // while NEVER dropping `'4'` (`dw0 >= 14, |dh0 - dh1| <= 9` and gap `<= 18px`)!
+        if (spans.size() == 2) {
+            int dw0 = spans[0].x1 - spans[0].x0 + 1;
+            int dh0 = spans[0].y1 - spans[0].y0 + 1;
+            int dh1 = spans[1].y1 - spans[1].y0 + 1;
+            int gapX = spans[1].x0 - spans[0].x1;
+            if ((dh0 < 30 && dw0 <= 10 && dh0 + 10 < dh1) ||
+                (dw0 <= 12 && dh0 >= dh1 + 12 && spans[1].x1 - spans[1].x0 + 1 >= 14) ||
+                (gapX >= 24 && (dh0 + 10 < dh1 || dw0 >= 28))) {
+                spans.erase(spans.begin());
+            }
+        }
+    if (spans.empty() || spans.size() > 3) return -1;
+    if (spans.size() >= 2) {
+        size_t lastIdx = spans.size() - 1;
+        size_t prevIdx = spans.size() - 2;
+        int lastW2 = spans[lastIdx].x1 - spans[lastIdx].x0 + 1;
+        int lastH2 = spans[lastIdx].y1 - spans[lastIdx].y0 + 1;
+        int prevH2 = spans[prevIdx].y1 - spans[prevIdx].y0 + 1;
+        if (!topClippedDigits && (spans[prevIdx].x1 - spans[prevIdx].x0 + 1) <= 24 &&
+            ((lastW2 >= 26 && spans[lastIdx].x1 >= capX1 - 3) ||
+             (lastW2 >= 21 && lastH2 >= prevH2 + 10 && decode7SegDigit(rgba, w, spans[lastIdx].x0, spans[lastIdx].y0, spans[lastIdx].x1, spans[lastIdx].y1) < 0))) {
+            spans[lastIdx].x1 = std::min(spans[lastIdx].x1, spans[lastIdx].x0 + 19);
+            // Recompute tight `y0..y1` excluding `<= 3px` top/bottom pill border bleed (`s094106 f217` `[← 142]` where `'2'` touched top/bottom pill border at `x=1573..1574`!)
+            int refY0 = std::max(innerRy0, spans[prevIdx].y0 - 6);
+            int refY1 = std::min(innerRy1, spans[prevIdx].y1 + 6);
+            int ny0 = refY1, ny1 = refY0;
+            for (int y = refY0; y <= refY1; ++y) {
+                int rh = 0;
+                for (int x = spans[lastIdx].x0; x <= spans[lastIdx].x1; ++x) {
+                    if (isLedStrokePx(getPx(rgba, w, x, y))) rh++;
+                }
+                if (rh >= 2) { if (y < ny0) ny0 = y; if (y > ny1) ny1 = y; }
+            }
+            if (ny1 > ny0) {
+                if (topClippedDigits && ny0 <= 2 && (ny1 - ny0 + 1) < 34) ny0 = ny1 - 37;
+                spans[lastIdx].y0 = ny0;
+                spans[lastIdx].y1 = ny1;
+            }
+        }
+        // If the leftmost or rightmost digit span in a 2/3-digit capsule merged with a shallow top corner rim arc (`s094036 f674..676` `[🔴← 110..108]`
+        // OR `s094106 f606..608` `[48..46 🟢↑]` where `spans[0].y0` starts `>= 6px` ABOVE `spans[1].y0` with shallow `1..4px` corner rows above a dark gap!),
+        // snap its `y0` down across the dark gap to the true top of the digit BEFORE `|y0_a - y0_b| > 10` rejects the multi-digit group!
+        if (!topClippedDigits && spans.size() >= 2) {
+            auto snapTopArc = [&](Span& spTarget, const Span& spRef) {
+                if (spRef.y0 - spTarget.y0 >= 6 && (spTarget.y1 - spTarget.y0 + 1) >= 46) {
+                    for (int yy = spTarget.y0 + 1; yy <= spRef.y0; ++yy) {
+                        int rh = 0;
+                        for (int xx = spTarget.x0; xx <= spTarget.x1; ++xx) {
+                            if (isLedStrokePx(getPx(rgba, w, xx, yy))) rh++;
+                        }
+                        if (rh <= 1) {
+                            for (int y2 = yy + 1; y2 <= spTarget.y1; ++y2) {
+                                int rh2 = 0;
+                                for (int xx = spTarget.x0; xx <= spTarget.x1; ++xx) {
+                                    if (isLedStrokePx(getPx(rgba, w, xx, y2))) rh2++;
+                                }
+                                if (rh2 >= 2) { spTarget.y0 = y2; break; }
+                            }
+                            break;
+                        }
+                    }
+                }
+            };
+            snapTopArc(spans.back(), spans[spans.size() - 2]);
+            snapTopArc(spans.front(), spans[1]);
+        }
+        // Align digit `'4'` (which lacks top/bottom horizontal bars `a`/`d` so its vertical extent is shorter on either side!)
+        // with its neighbor digit (`'14'` in `frame_000519` or `'48'` in `frame_000985`) — check compatibility BEFORE overwriting!
+            for (size_t k = 1; k < spans.size(); ++k) {
+                int dy0Tol = (spans[k - 1].y0 < 0 || spans[k].y0 < 0) ? 14 : 10;
+                if (std::abs(spans[k - 1].y0 - spans[k].y0) > dy0Tol || std::abs(spans[k - 1].y1 - spans[k].y1) > 12) {
+                    return -1;
+                }
+                if (spans[k].x0 - spans[k - 1].x1 > 38) return -1;
+            }
+            // Reject right-clipped 2-digit countdowns at the right border of a top-clipped capsule (`s011314 f462..465` where `[← 34..31]`'s
+            // right digit `'4'..'1'` sits within `3px` of `capX1` so only its left vertical bar is inside the capsule and looks like `'1'`/`'3'`!):
+            if (topClippedDigits && spans.size() >= 2 &&
+                (spans.back().x1 - spans.back().x0 + 1) <= 13 &&
+                spans.back().x1 >= capX1 - 3) {
+                return -1;
+            }
+            int alignedY0 = spans[0].y0, alignedY1 = spans[0].y1;
+            for (const auto& sp : spans) {
+                alignedY0 = std::min(alignedY0, sp.y0);
+                alignedY1 = std::max(alignedY1, sp.y1);
+            }
+            // Only expand full-width digits (`dw >= 11`, e.g. `'4'` lacking `a`/`d` bars in `'14'`/`'48'`/`'142'`);
+            // keep narrow `'1'` (`dw <= 10`) on its tight vertical stem so `'1'`'s `lit / total >= 40%` stays crisp!
+            // NOTE: When top-clipped (`alignedY0 < 0`), re-anchor `alignedY0 = alignedY1 - 47` from the tallest `alignedY1`
+            // so `'1'` (which lacks bottom bar `d` and ends `4px` above `'3'`) doesn't pull `alignedY0` up by 4px!
+            // NOTE: When top-clipped (`alignedY0 < 0`), ONLY expand full-width digits (`dw >= 14`) while keeping narrow `'1'` (`dw <= 12`, e.g. `31` in `s011314 f462..465` where `'1'` is 3px wide!) narrow!
+            if (alignedY0 < 0) alignedY0 = alignedY1 - 47;
+        for (auto& sp : spans) {
+            int minExpandW = (alignedY0 < 0) ? 14 : 11;
+            if ((sp.x1 - sp.x0 + 1) >= minExpandW) {
+                sp.y0 = alignedY0;
+                sp.y1 = alignedY1;
+            }
+        }
+    }
+
+    auto decodeTopClippedDigit = [&](const Span& sp) -> int {
+        int dw = sp.x1 - sp.x0 + 1;
+        int dh = sp.y1 - sp.y0 + 1; // 48 when virtually anchored
+        if (dw <= 13) return 1;
+        auto sRect = [&](float rx0, float ry0, float rx1, float ry1) -> float {
+            int sx0 = sp.x0 + (int)std::floor(rx0 * (dw - 1));
+            int sx1 = sp.x0 + (int)std::ceil(rx1 * (dw - 1));
+            int sy0 = sp.y0 + (int)std::floor(ry0 * (dh - 1));
+            int sy1 = sp.y0 + (int)std::ceil(ry1 * (dh - 1));
+            if (sy1 < 1) return -1.0f; // completely off-screen above y=0!
+            sy0 = std::max(0, sy0);
+            int hits = 0, cnt = 0;
+            for (int y = sy0; y <= std::min(h - 1, sy1); ++y) {
+                for (int x = sx0; x <= sx1; ++x) {
+                    cnt++;
+                    if (lumOf(getPx(rgba, w, x, y)) >= 148) hits++;
+                }
+            }
+            return cnt >= 4 ? (float)hits / cnt : -1.0f;
+        };
+        float segs[7] = {
+            sRect(0.24f, 0.00f, 0.72f, 0.15f), // a
+            sRect(0.72f, 0.16f, 1.00f, 0.42f), // b
+            sRect(0.72f, 0.58f, 1.00f, 0.84f), // c
+            sRect(0.24f, 0.85f, 0.72f, 1.00f), // d
+            sRect(0.00f, 0.58f, 0.28f, 0.84f), // e
+            sRect(0.00f, 0.16f, 0.28f, 0.42f), // f
+            sRect(0.24f, 0.43f, 0.72f, 0.57f), // g
+        };
+        static constexpr int kPat[10][7] = {
+            {1,1,1,1,1,1,0},{0,1,1,0,0,0,0},{1,1,0,1,1,0,1},{1,1,1,1,0,0,1},{0,1,1,0,0,1,1},
+            {1,0,1,1,0,1,1},{1,0,1,1,1,1,1},{1,1,1,0,0,0,0},{1,1,1,1,1,1,1},{1,1,1,1,0,1,1}
+        };
+        int bestD = -1; float bestS = -999.0f;
+        for (int dig = 0; dig <= 9; ++dig) {
+            if (dig == 1) continue;
+            float sc = 0.0f; int used = 0;
+            for (int s = 0; s < 7; ++s) {
+                if (segs[s] < 0.0f) continue; // skip clipped top segment `a`!
+                used++;
+                sc += kPat[dig][s] ? (segs[s] - 0.30f) : (0.30f - segs[s]);
+            }
+            if (used >= 4 && sc > bestS) { bestS = sc; bestD = dig; }
+        }
+        return (bestS >= 0.72f) ? bestD : -1;
+    };
+
+    int value = 0;
+    for (const auto& sp : spans) {
+        int d = (sp.y0 < 0)
+                ? decodeTopClippedDigit(sp)
+                : decode7SegDigit(rgba, w, sp.x0, sp.y0, sp.x1, sp.y1);
+        if (d < 0) return -1;
+        value = value * 10 + d;
+    }
+    if (spans.size() == 3 && (value < 100 || value > 199)) return -1;
+    return value;
+}
+
+bool classifyBulbArrow(const uint8_t* rgba, int w, int cx, int cy, int rad, ArrowDir& outDir, float* outConf = nullptr, SceneMode mode = SceneMode::AmapNavigating) {
+    if (outConf) *outConf = 0.0f;
+    auto countCapsuleRect = [&](int rx0, int ry0, int rx1, int ry1) {
+        int c = 0, tot = 0;
+        for (int y = std::max(0, ry0); y <= std::min(719, ry1); y += 3) {
+            for (int x = std::max(0, rx0); x <= std::min(w - 1, rx1); x += 3) {
+                tot++;
+                if (isCapsuleDarkBg(getPx(rgba, w, x, y))) c++;
+            }
+        }
+        return tot > 0 ? (float)c / tot : 0.0f;
+    };
+
+    float capRight = countCapsuleRect(cx + rad + 6, cy - rad + 10, cx + rad + 68, cy + rad - 10);
+    float capLeft  = countCapsuleRect(cx - rad - 68, cy - rad + 10, cx - rad - 6, cy + rad - 10);
+    float capBelow = countCapsuleRect(cx - rad + 6, cy + rad + 4, cx + rad - 6, cy + rad + 48);
+
+    // Require genuine dark navy traffic-light capsule (>= 50% uniform dark bg; note `capBelow` is ONLY used by multi-bulb
+    // horizontal panels where a neighbor bulb sits within `dx <= 115px` — standalone circular countdown bubbles like `🟢 60`
+    // in `frame_000433` sit over 3D road asphalt below without a horizontal capsule `capLeft`/`capRight`!)
+    if (capRight < 0.50f && capLeft < 0.50f && capBelow < 0.50f) {
+        return false;
+    }
+
+    int innerR = std::max(10, rad - 7);
+    int safeR = std::max(8, innerR - 2);
+    int safeR2 = safeR * safeR;
+
+    int wCount = 0;
+    int centerVertStem = 0, centerHorizStem = 0;
+    int ax0 = 999, ax1 = -999;
+    int minShaftY = 999, maxShaftY = -999;
+
+    for (int dy = -innerR; dy <= innerR; ++dy) {
+        int rowWideRun = 0;
+        for (int dx = -innerR; dx <= innerR; ++dx) {
+            if (dx * dx + dy * dy > innerR * innerR) continue;
+            Pixel p = getPx(rgba, w, cx + dx, cy + dy);
+            if (lumOf(p) >= 180 && p.b >= 140) {
+                wCount++;
+                if (std::abs(dx) <= 4 && std::abs(dy) <= innerR - 4) centerVertStem++;
+                if (std::abs(dy) <= 4 && std::abs(dx) <= innerR - 4) centerHorizStem++;
+                if (dx * dx + dy * dy <= safeR2 && std::abs(dy) <= 16) {
+                    if (dx < ax0) ax0 = dx;
+                    if (dx > ax1) ax1 = dx;
+                    rowWideRun++;
+                }
+            }
+        }
+        if (rowWideRun >= 16) {
+            if (dy < minShaftY) minShaftY = dy;
+            if (dy > maxShaftY) maxShaftY = dy;
+        }
+    }
+
+    int area = (int)(3.14159f * innerR * innerR);
+    // Distinguish a real horizontal traffic-light capsule from a standalone circular countdown bubble (`frame_000320` `(62)`,
+    // `frame_000407` `(13)`) over dark night sky/asphalt WITHOUT fragile bottom-rim `lum >= 88` (which fails at `lum = 84`
+    // when a stopped red-light capsule `[32 🔴↑]` sits over black intersection asphalt in `session_012525/frame_000060`!):
+    // A real capsule on left/right has EITHER:
+    //   a) readable 7-seg digits (`read7SegNumberInBox >= 0`) inside that adjacent box, OR
+    //   b) top bright specular border (`topR >= 3`, `lum >= 80`) + subtle bottom border (`botR >= 2`, `lum >= 68`).
+    auto hasVerifiedSideCapsule = [&](int sideSign) -> bool {
+        // NEVER mistake Amap's dark navy speedometer ball (`x = 845..962, y = 38..154` in Navigating mode, e.g. `s094737 f183..185`
+        // where a half-occluded red bubble `@(993, 92)` sat right next to the dark `[27 km/h]` ball!) for a traffic-light capsule!
+        if (mode == SceneMode::AmapNavigating && sideSign < 0 && cx <= 1055 && cy <= 175) {
+            return false;
+        }
+        int xStart = (sideSign < 0) ? (cx - rad - 74) : (cx + rad + 6);
+        int xEnd   = (sideSign < 0) ? (cx - rad - 6)  : (cx + rad + 74);
+        int darkHits = 0, tot = 0, topR = 0, botR = 0;
+        for (int sx = xStart; sx <= xEnd; sx += 6) {
+            if (sx < 0 || sx >= w) continue;
+            for (int sy = std::max(0, cy - rad + 8); sy <= std::min(718, cy + rad - 8); sy += 4) {
+                tot++;
+                if (isCapsuleDarkBg(getPx(rgba, w, sx, sy))) darkHits++;
+            }
+            bool tHit = false, bHit = false;
+            int midL = lumOf(getPx(rgba, w, sx, std::clamp(cy, 0, 719)));
+            for (int dr = -5; dr <= 5; ++dr) {
+                int tl = lumOf(getPx(rgba, w, sx, std::clamp(cy - rad + dr, 0, 719)));
+                int bl = lumOf(getPx(rgba, w, sx, std::clamp(cy + rad + dr, 0, 719)));
+                if (!tHit && tl >= 75 && tl >= midL + 14) tHit = true;
+                if (!bHit && bl >= 65 && bl >= midL + 12) bHit = true;
+            }
+            if (tHit) topR++;
+            if (bHit) botR++;
+        }
+        if (tot == 0 || darkHits * 100 / tot < 55) return false;
+        if ((cy - rad <= 5) ? (botR >= 3) : (topR >= 3 && botR >= 2)) return true;
+        int digX0 = (sideSign < 0) ? (cx - rad - 110) : (cx + rad + 6);
+        int digX1 = (sideSign < 0) ? (cx - rad - 6)   : (cx + rad + 108);
+        if (read7SegNumberInBox(rgba, w, 720, digX0, std::max(0, cy - rad + 1), digX1, std::min(719, cy + rad - 1)) >= 0) {
+            return true;
+        }
+        return false;
+    };
+    auto hasNeighborBulbSide = [&](int dxSign) -> bool {
+        // Dual-panel bulbs sit `78..88px` center-to-center (`s082838 f803..834` where `rad ~ 26..28`, `2*rad+6 = 58px` is between the bulbs!);
+        // scan across `step in {2*rad + 6, 72, 84}` using both outer & tinted interior bulb pixels!
+        int hits = 0;
+        for (int dist : {2 * rad + 6, 72, 84}) {
+            int nx = cx + dxSign * dist;
+            if (nx < 160 || nx >= w - 20) continue;
+            for (int dy = -12; dy <= 12; dy += 6) {
+                for (int dx = -8; dx <= 8; dx += 4) {
+                    Pixel p = getPx(rgba, w, std::clamp(nx + dx, 0, w - 1), std::clamp(cy + dy, 0, 719));
+                    LightColor oc = classifyBulbOuterPixel(p);
+                    if (oc != LightColor::None ||
+                        matchesBulbTintedInterior(p, LightColor::Red) ||
+                        matchesBulbTintedInterior(p, LightColor::Green) ||
+                        matchesBulbTintedInterior(p, LightColor::Yellow)) {
+                        hits++;
+                    }
+                }
+            }
+            if (hits >= 5) return true;
+        }
+        return false;
+    };
+    bool realCapBelow = (capBelow >= 0.50f) && (hasNeighborBulbSide(-1) || hasNeighborBulbSide(1));
+    if (!realCapBelow && !hasVerifiedSideCapsule(-1) && !hasVerifiedSideCapsule(+1)) {
+        return false;
+    }
+    if (wCount < 18 || wCount > area * 0.62f) return false;
+
+    float spanLen = 9.0f * (2 * (innerR - 4) + 1);
+    float vertStemRatio  = (float)centerVertStem / spanLen;
+    float horizStemRatio = (float)centerHorizStem / spanLen;
+
+    // Count continuous horizontal white run strictly near `dy in -2..+5` (`maxCenterHorizRun`):
+    int maxCenterHorizRun = 0;
+    for (int dy = -2; dy <= 5; ++dy) {
+        int curRun = 0;
+        for (int dx = -safeR; dx <= safeR; ++dx) {
+            if (dx * dx + dy * dy > safeR2) continue;
+            Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+            if (lumOf(p) >= 180 && p.b >= 145) {
+                curRun++;
+                if (curRun > maxCenterHorizRun) maxCenterHorizRun = curRun;
+            } else {
+                curRun = 0;
+            }
+        }
+    }
+
+    // 1. Check Vertical Straight arrow (`↑`) FIRST — tolerant to `±8px` vertical `cy` & `±2px` horizontal `cx` shift:
+    //    Scan candidate lower-shaft bands `sdy in {7, 9, 11, 13, 15, 17, 19}`:
+    //    - A true `↑` arrow has a vertical shaft strictly confined within `|dx| <= 5` (`bc >= 15`) AND ZERO outer wing pixels
+    //      outside `|dx| >= 8` (`bo <= 4`) across ALL rows of the 8px band (`rowHits >= 6` with constant X centroid `|xRowMax - xRowMin| <= 1.4`!).
+    //    - By contrast, a `←` or `→` lower diagonal chevron wing (`s082838 f805, f807`) slopes diagonally across X (`|xRowMax - xRowMin| >= 2.5`)!
+    //    Testing `|xRowMax - xRowMin| <= 1.4` instead of `bL vs bR` around `dx=0` is 100% immune to a 1..2px `cx` offset (`s012525 f054..091`)!
+    {
+        int maxScanDy = std::max(safeR + 2, rad - 3);
+        int bestBotCenter = 0, bestBotOuter = 99;
+        bool bestVertical = false;
+        for (int sdy : {7, 9, 11, 13, 15, 17, 19}) {
+            if (sdy + 5 > maxScanDy) continue;
+            int bc = 0, bo = 0, rowHits = 0;
+            float minMeanX = 999.0f, maxMeanX = -999.0f;
+            for (int dy = sdy; dy <= std::min(sdy + 7, maxScanDy); ++dy) {
+                int rSumX = 0, rCnt = 0;
+                for (int dx = -safeR - 2; dx <= safeR + 2; ++dx) {
+                    if (dx * dx + dy * dy > maxScanDy * maxScanDy) continue;
+                    Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                    if (lumOf(p) >= 180 && p.b >= 145) {
+                        if (std::abs(dx) <= 6) {
+                            bc++;
+                            rSumX += dx;
+                            rCnt++;
+                        } else if (std::abs(dx) >= 8) {
+                            bo++;
+                        }
+                    }
+                }
+                if (rCnt >= 3) {
+                    rowHits++;
+                    float mx = (float)rSumX / rCnt;
+                    if (mx < minMeanX) minMeanX = mx;
+                    if (mx > maxMeanX) maxMeanX = mx;
+                }
+            }
+            bool trueVerticalStem = (rowHits >= 6 && (maxMeanX - minMeanX) <= 1.4f);
+            if (bo <= 5 && trueVerticalStem && bc > bestBotCenter) {
+                bestBotCenter = bc;
+                bestBotOuter = bo;
+                bestVertical = true;
+            }
+        }
+        bool notFullHorizShaft = (maxCenterHorizRun < 31) ||
+                                 (maxCenterHorizRun < 38 && vertStemRatio >= 0.50f && bestBotCenter >= 36);
+        // Also check upper chevron symmetry (`s094106 f243` where an animated pie-sweep `←` left a vertical right-chevron slice
+        // at `dx = +3..+6` with `topLeftWing = 0` vs `topRightWing >= 18`, whereas a genuine `↑` arrow has symmetric left & right wings!):
+        int topLeftWing = 0, topRightWing = 0;
+        for (int dy = -safeR + 1; dy <= 0; ++dy) {
+            for (int dx = -safeR + 2; dx <= safeR - 2; ++dx) {
+                if (dx * dx + dy * dy > safeR2) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 145) {
+                    if (dx <= -5) topLeftWing++;
+                    else if (dx >= 5) topRightWing++;
+                }
+            }
+        }
+        bool symmetricUpHead = (topLeftWing >= 3 && topRightWing >= 3) || (std::abs(topLeftWing - topRightWing) <= 10);
+        if (bestVertical && symmetricUpHead && bestBotCenter >= 15 && bestBotOuter <= 5 &&
+            vertStemRatio >= 0.24f && notFullHorizShaft) {
+            outDir = ArrowDir::Straight;
+            if (outConf) *outConf = (bestBotCenter >= 24 && bestBotOuter <= 2) ? 1.0f : 0.90f;
+            return true;
+        }
+    }
+
+    // 1b. Half-swept Vertical Straight arrow (`↑`, e.g. `frame_000599`, `s094036 f1031, f1043`, `s012525 f0020`, `s094106 f571, f851` where the animated pie-sweep
+    //     cleared the lower shaft `dy >= 4` while leaving the symmetric upper `↑` head & upper stem `dy = -24..+2` intact,
+    //     OR `s094106 f437..439` where the upward-scrolling `↑` chevron has its pointed tip at top `dy0` and widens symmetrically downward `w(dy0+10) >= w(dy0) + 12`!):
+    if (maxCenterHorizRun < 24 && vertStemRatio >= 0.22f && horizStemRatio <= 0.34f && vertStemRatio >= horizStemRatio + 0.16f) {
+        int topStem = 0, topWingL = 0, topWingR = 0, botWide = 0;
+        for (int dy = -safeR; dy <= safeR; ++dy) {
+            for (int dx = -safeR; dx <= safeR; ++dx) {
+                if (dx * dx + dy * dy > safeR2) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 140) {
+                    if (dy >= -safeR + 1 && dy <= 2 && std::abs(dx) <= 4) topStem++;
+                    if (dy >= -safeR + 1 && dy <= -4 && dx <= -6 && dx >= -16) topWingL++;
+                    if (dy >= -safeR + 1 && dy <= -4 && dx >= 6  && dx <= 16)  topWingR++;
+                    if (dy >= 6 && std::abs(dx) >= 7) botWide++;
+                }
+            }
+        }
+        if (topStem >= 26 && topWingL >= 2 && topWingR >= 2 && botWide <= 24) {
+            outDir = ArrowDir::Straight;
+            if (outConf) *outConf = 0.85f;
+            return true;
+        }
+    }
+    // Upward-scrolling `↑` chevron (`s094106 f437..439`): find first row `tipDy` with `>= 4` white pixels near center (`|dx| <= 6`),
+    // verify width grows monotonically across the next 12px (`tipDy .. tipDy + 12`) from `<= 12px` to `>= 26px` with symmetric left/right wings!
+    if (vertStemRatio >= 0.30f && vertStemRatio >= horizStemRatio + 0.16f) {
+        int tipDy = 999;
+        for (int dy = -14; dy <= 8; ++dy) {
+            int cHit = 0, oHit = 0;
+            for (int dx = -safeR + 2; dx <= safeR - 2; ++dx) {
+                if (dx * dx + dy * dy > safeR2) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 145) {
+                    if (std::abs(dx) <= 6) cHit++;
+                    else oHit++;
+                }
+            }
+            if (cHit >= 4 && oHit <= 4) { tipDy = dy; break; }
+        }
+        if (tipDy <= 8 && tipDy + 12 <= safeR) {
+            int wMid = 0, wLow = 0, symL = 0, symR = 0;
+            for (int dx = -safeR + 1; dx <= safeR - 1; ++dx) {
+                if (dx * dx + (tipDy + 6) * (tipDy + 6) <= safeR2) {
+                    Pixel pm = getPx(rgba, w, cx + dx, std::clamp(cy + tipDy + 6, 0, 719));
+                    if (lumOf(pm) >= 180 && pm.b >= 145) wMid++;
+                }
+                if (dx * dx + (tipDy + 12) * (tipDy + 12) <= safeR2) {
+                    Pixel pl = getPx(rgba, w, cx + dx, std::clamp(cy + tipDy + 12, 0, 719));
+                    if (lumOf(pl) >= 180 && pl.b >= 145) {
+                        wLow++;
+                        if (dx <= -4) symL++;
+                        else if (dx >= 4) symR++;
+                    }
+                }
+            }
+            if (wMid >= 14 && wLow >= wMid + 8 && wLow >= 26 && symL >= 8 && symR >= 8 && std::abs(symL - symR) <= 5) {
+                outDir = ArrowDir::Straight;
+                if (outConf) *outConf = 0.85f;
+                return true;
+            }
+        }
+    }
+
+    // 1c. Off-center Straight `↑` arrow (`s011532 f640..720`, `s011456 f820..880`, where the bulb bbox center `cx` shifted
+    //     4..8px right due to left-edge occlusion or capsule boundary, leaving a clean vertical `↑` shaft `>= 18px` tall below a
+    //     horizontal chevron base `w >= 16px` with ZERO white shaft pixels to the right of the chevron!):
+    {
+        int stemCx = -999, bestStemLen = 0;
+        for (int dx = -22; dx <= 16; ++dx) {
+            int run = 0, maxR = 0;
+            for (int dy = -6; dy <= safeR + 2; ++dy) {
+                if (dx * dx + dy * dy > (safeR + 6) * (safeR + 6)) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 140) { if (++run > maxR) maxR = run; }
+                else run = 0;
+            }
+            if (maxR > bestStemLen) { bestStemLen = maxR; stemCx = dx; }
+        }
+        if (bestStemLen >= 18 && stemCx <= -8 && stemCx >= -22) {
+            int lowerOutL = 0, lowerOutR = 0, upperFlareL = 0, upperFlareR = 0;
+            for (int dy = -safeR + 2; dy <= safeR + 1; ++dy) {
+                for (int dx = -safeR - 2; dx <= safeR - 1; ++dx) {
+                    if (dx * dx + dy * dy > (safeR + 6) * (safeR + 6)) continue;
+                    Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                    if (lumOf(p) >= 180 && p.b >= 140) {
+                        if (dy >= 10) {
+                            if (dx < stemCx - 6) lowerOutL++;
+                            else if (dx > stemCx + 6) lowerOutR++;
+                        } else if (dy >= -16 && dy <= 4) {
+                            if (dx < stemCx - 5) upperFlareL++;
+                            else if (dx > stemCx + 5) upperFlareR++;
+                        }
+                    }
+                }
+            }
+            if (lowerOutL <= 4 && lowerOutR <= 8 && upperFlareR >= 16 && upperFlareL >= 12) {
+                outDir = ArrowDir::Straight;
+                if (outConf) *outConf = 0.88f;
+                return true;
+            }
+        }
+    }
+
+    // 2. Horizontal arrow (Left `←` or Right `→`) — including `maxCenterHorizRun >= 25` (`frame_000224`, `frame_000395`) and animated pie-sweep (`227`, `748`, `773`, `s094106 f243`)!
+    if (maxCenterHorizRun >= 25 ||
+        (horizStemRatio >= 0.36f && horizStemRatio >= vertStemRatio - 0.02f) ||
+        (horizStemRatio >= 0.24f && vertStemRatio < 0.22f && ax1 >= ax0 + 8) ||
+        (horizStemRatio >= 0.16f && vertStemRatio < 0.28f && ax1 >= ax0 + 6)) {
+        int shaftDy = (minShaftY <= maxShaftY) ? ((minShaftY + maxShaftY) / 2) : 0;
+        shaftDy = std::clamp(shaftDy, -6, 8);
+
+        int chevR2 = std::max(64, (safeR - 4) * (safeR - 4));
+        double sumDxInner = 0.0, sumDxOuter = 0.0;
+        int cntInner = 0, cntOuter = 0;
+        int leftWing = 0, rightWing = 0;
+        for (int dy = -16; dy <= 16; ++dy) {
+            int ady = std::abs(dy - shaftDy);
+            if (ady < 5 || ady > 14) continue;
+            for (int dx = -safeR + 3; dx <= safeR - 3; ++dx) {
+                if (dx * dx + dy * dy > chevR2) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 145) {
+                    if (dx < -2) leftWing++;
+                    else if (dx > 2) rightWing++;
+                    if (ady >= 6 && ady <= 10) {
+                        sumDxInner += dx;
+                        cntInner++;
+                    } else if (ady >= 11) {
+                        sumDxOuter += dx;
+                        cntOuter++;
+                    }
+                }
+            }
+        }
+        // Check if animated pie-sweep left a gap between outer rim arc (`dx <= -10` or `dx >= 10`) and main chevron (`frame_000227`, `frame_000773`):
+        // In an animated pie-sweep `◀` (`frame_000227`, `frame_000656`, `frame_000773`), the main filled triangle sits on the RIGHT half (`rightWing >> leftWing`)
+        // and flares vertically from tip (`dx ≈ +1`) to base (`dx ≈ +16`)!
+        bool hasShaftGap = false;
+        if (ax1 - ax0 >= 14) {
+            int zeroRun = 0;
+            for (int dx = ax0 + 3; dx <= ax1 - 3; ++dx) {
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + shaftDy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 145) zeroRun = 0;
+                else if (++zeroRun >= 4) hasShaftGap = true;
+            }
+        }
+        if (hasShaftGap) {
+            if (std::abs(rightWing - leftWing) >= 10) {
+                // In an animated pie-sweep `◀` (`frame_000227`, `frame_000656`, `frame_000773`, `s094106 f243`), `domSign > 0` (`rightWing >> leftWing`):
+                // NEVER require `meanWingX >= tipX + 1.8` when `tipX` starts mid-chevron due to the sweep (`f243` had `tipX = 11, meanWingX = 8.9`),
+                // because a RIGHT arrow `▶` NEVER has its wing triangle on `dx > 0` with `hasShaftGap` and `rightWing >> leftWing`!
+                outDir = (rightWing > leftWing) ? ArrowDir::Left : ArrowDir::Right;
+                if (outConf) *outConf = 0.72f;
+                return true;
+            }
+            int leftCorePx = 0, rightCorePx = 0, leftOuterShaft = 0, rightOuterShaft = 0;
+            for (int dy = -12; dy <= 12; ++dy) {
+                for (int dx = -safeR + 2; dx <= safeR - 2; ++dx) {
+                    if (dx * dx + dy * dy > safeR2) continue;
+                    Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                    if (lumOf(p) >= 180 && p.b >= 145) {
+                        if (std::abs(dy - shaftDy) >= 4) {
+                            if (dx < -1) leftCorePx++;
+                            else if (dx > 1) rightCorePx++;
+                        }
+                        if (std::abs(dy - shaftDy) <= 3) {
+                            if (dx < 0) leftOuterShaft++;
+                            else if (dx > 0) rightOuterShaft++;
+                        }
+                    }
+                }
+            }
+            if (std::abs(rightCorePx - leftCorePx) >= 4) {
+                outDir = (rightCorePx > leftCorePx) ? ArrowDir::Left : ArrowDir::Right;
+            } else {
+                outDir = (leftOuterShaft >= rightOuterShaft) ? ArrowDir::Left : ArrowDir::Right;
+            }
+            if (outConf) *outConf = 0.55f;
+            return true;
+        }
+
+        if (!hasShaftGap && cntInner >= 8 && cntOuter >= 6) {
+            double meanInner = sumDxInner / cntInner;
+            double meanOuter = sumDxOuter / cntOuter;
+            if (std::abs(meanOuter - meanInner) >= 1.5) {
+                outDir = (meanOuter >= meanInner) ? ArrowDir::Left : ArrowDir::Right;
+                if (outConf) *outConf = (std::abs(meanOuter - meanInner) >= 2.2) ? 0.95f : 0.75f;
+            } else {
+                outDir = (leftWing >= rightWing) ? ArrowDir::Left : ArrowDir::Right;
+                if (outConf) *outConf = 0.72f;
+            }
+        } else if (std::abs(rightWing - leftWing) >= 12) {
+            // If `hasShaftGap == false` ONLY because `ax0` skipped a thin sweep arc (`s094106 f243` where `rightWing >> leftWing`
+            // on the RIGHT half `dx = +6..+24` of a swept `←` arrow!), check whether the dominant wing sits on `dx > +6` (`←` base)
+            // vs `dx < -6` (`→` base): wait — for a normal FULL `←` arrow (`leftWing > rightWing`), `leftWing > rightWing` gives `Left`,
+            // WHEREAS for a right-heavy swept `←` (`f243`, where `ax0 >= 0` because the entire left half of the arrow was swept away!),
+            // `ax0 >= -2` proves the left half was swept clean, so a triangle on `dx >= 0` tapering LEFT toward `dx ≈ 0` is `←`!
+            if (ax0 >= -2 && rightWing > leftWing) {
+                outDir = ArrowDir::Left;
+            } else if (ax1 <= 2 && leftWing > rightWing) {
+                outDir = ArrowDir::Right;
+            } else {
+                outDir = (leftWing >= rightWing) ? ArrowDir::Left : ArrowDir::Right;
+            }
+            if (outConf) *outConf = 0.70f;
+        } else {
+            outDir = (leftWing >= rightWing) ? ArrowDir::Left : ArrowDir::Right;
+            if (outConf) *outConf = 0.68f;
+        }
+        return true;
+    }
+
+    // 2c. Half-swept Vertical Straight arrow (`↑`, e.g. `frame_000599`, `s094036 f1031, f1043`, `s012525 f0020` where the animated pie-sweep
+    //     cleared the lower shaft `dy >= 4` while leaving the upper `↑` head & upper stem `dy = -24..+2` intact!):
+    if (maxCenterHorizRun < 24 && vertStemRatio >= 0.22f && horizStemRatio <= 0.24f) {
+        int topStem = 0, topWing = 0, botWide = 0;
+        for (int dy = -safeR; dy <= safeR; ++dy) {
+            for (int dx = -safeR; dx <= safeR; ++dx) {
+                if (dx * dx + dy * dy > safeR2) continue;
+                Pixel p = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, 719));
+                if (lumOf(p) >= 180 && p.b >= 140) {
+                    if (dy >= -safeR + 1 && dy <= 2 && std::abs(dx) <= 4) topStem++;
+                    if (dy >= -safeR + 1 && dy <= -4 && std::abs(dx) >= 6 && std::abs(dx) <= 16) topWing++;
+                    if (dy >= 6 && std::abs(dx) >= 7) botWide++;
+                }
+            }
+        }
+        if (topStem >= 26 && topWing >= 3 && botWide <= 24) {
+            outDir = ArrowDir::Straight;
+            if (outConf) *outConf = 0.85f;
+            return true;
+        }
+    }
+
+    // 3. Check for genuine U-Turn (`↩`) topology BEFORE falling back:
+    //    Require ZERO red destination-pin (`终`) overlap inside OR directly above `cy - rad - 16 .. cy + 10` (`redPinPx <= 4`,
+    //    so a red `'终'` pin overlapping the top of standalone green bubble `(20)` in `s094036 f957` NEVER looks like `↩ 0`!)
+    int topArch = 0, leftLeg = 0, rightLeg = 0, centerGap = 0, redPinPx = 0;
+    for (int dy = -rad - 16; dy <= 10; ++dy) {
+        for (int dx = -safeR; dx <= safeR; ++dx) {
+            Pixel p = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), std::clamp(cy + dy, 0, 719));
+            if (p.r >= 165 && p.g <= 95 && (int)p.r - (int)p.g >= 75) redPinPx++;
+            if (dy >= -14 && dx * dx + dy * dy <= safeR2 && std::abs(dx) <= 13 && lumOf(p) >= 180 && p.b >= 145) {
+                if (dy >= -14 && dy <= -5 && std::abs(dx) <= 5) topArch++;
+                if (dy >= -4 && dy <= 10 && dx >= -13 && dx <= -4) leftLeg++;
+                if (dy >= -4 && dy <= 10 && dx >= 4 && dx <= 13) rightLeg++;
+                if (dy >= -2 && dy <= 8 && std::abs(dx) <= 2) centerGap++;
+            }
+        }
+    }
+    if (redPinPx <= 4 && topArch >= 12 && leftLeg >= 18 && rightLeg >= 18 && centerGap <= 6) {
+        outDir = ArrowDir::UTurn;
+        if (outConf) *outConf = 0.92f;
+        return true;
+    }
+
+    // 4. Animated pie-sweep circular full-phase bulb (`frame_000290` `[ 🟢 41 ]`)
+    //    OR solid glossy circular bulb (`frame_000299` `[ 23 🔴 ]`):
+    if (vertStemRatio < 0.20f && horizStemRatio < 0.20f) {
+        int centerColTicks = 0, glossyCoreTicks = 0;
+        for (int dy = -innerR + 2; dy <= innerR - 2; ++dy) {
+            for (int dx = -5; dx <= 5; ++dx) {
+                Pixel p = getPx(rgba, w, cx + dx, cy + dy);
+                if (lumOf(p) >= 175 && p.b >= 135) centerColTicks++;
+                if (lumOf(p) >= 135 && std::min({p.r, p.g, p.b}) >= 95) glossyCoreTicks++;
+            }
+        }
+        if (centerColTicks >= 14 || (glossyCoreTicks >= 24 && wCount == 0)) {
+            outDir = ArrowDir::Circle;
+            if (outConf) *outConf = 0.45f;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Read 1 or 2 white 7-segment digits inside a standalone circular countdown bubble (`frame_000320` `(62)`,
+// `frame_000407` `(49)` / `(13)`, `frame_000433` `(60)`, `frame_000816` `(39)`).
+// Rejects destination pins `终`, warning icons `!`, and speed-limit rings!
+int readCircularBubbleSeconds(const uint8_t* rgba, int w, int h, int cx, int cy, int rad, LightColor col) {
+    if (rad < 21 || rad > 38 || cx - rad < 160 || cx + rad >= w - 10) return -1;
+
+    // 1) Circular geometry check: outside the circle at `r = rad + 6..9` on at least 6 of 8 directions,
+    //    pixels must NOT be `col` (rejects long 3D green/red route ribbons and wide pills!),
+    //    AND top arc (`dir 5, 6, 7` at `dr = 0..5`) must have bright glossy top highlight (`lum >= 120` or `minCh >= 95`)!
+    static constexpr int kDx8[8] = {100, 71, 0, -71, -100, -71, 0, 71};
+    static constexpr int kDy8[8] = {0, 71, 100, 71, 0, -71, -100, -71};
+    int nonColOutside = 0, testedOutside = 0, topHighlight = 0;
+    int colRightOut = 0, colLeftOut = 0;
+    for (int k = 0; k < 8; ++k) {
+        int ox = cx + ((rad + 8) * kDx8[k]) / 100;
+        int oy = cy + ((rad + 8) * kDy8[k]) / 100;
+        if (ox >= 0 && ox < w && oy >= 2 && oy < h - 2) {
+            testedOutside++;
+            Pixel op = getPx(rgba, w, ox, oy);
+            if (classifyBulbOuterPixel(op) != col && !matchesBulbTintedInterior(op, col)) {
+                nonColOutside++;
+            } else {
+                if (k == 0 || k == 1 || k == 7) colRightOut++;
+                if (k == 3 || k == 4 || k == 5) colLeftOut++;
+            }
+        }
+        if (k >= 5) {
+            for (int dr = -2; dr <= 5; ++dr) {
+                int ax = cx + ((rad + dr) * kDx8[k]) / 100;
+                int ay = cy + ((rad + dr) * kDy8[k]) / 100;
+                if (ax >= 0 && ax < w && ay >= 1 && ay < h - 2) {
+                    Pixel tp = getPx(rgba, w, ax, ay);
+                    if (lumOf(tp) >= 120 && std::min({tp.r, tp.g, tp.b}) >= 92) { topHighlight++; break; }
+                }
+            }
+        }
+    }
+    // Allow up to 2 adjacent outer hits ON ONE SIDE ONLY (`colRightOut == 0 || colLeftOut == 0`), so a destination pin `'终'`
+    // touching the right edge of a standalone red bubble (`s094106 f912` `(8)` at `(1259,75)`) still decodes cleanly as `(8)`,
+    // while long bilateral route ribbons (`colRightOut > 0 && colLeftOut > 0`) remain strictly rejected!
+    bool validOutside = (nonColOutside >= testedOutside - 1) ||
+                        (nonColOutside >= testedOutside - 2 && (colRightOut == 0 || colLeftOut == 0));
+    if (testedOutside < 5 || !validOutside) return -1;
+    if (cy - rad >= 4 && topHighlight < 1) return -1;
+
+    // Re-center `cy` vertically if bottom cyan rim of a green bubble was excluded from `maxY` (`frame_000407` `(13)` where bottom is `(16,195,145)`):
+    if (col == LightColor::Green && cy + rad + 10 < h) {
+        for (int dy = rad; dy <= rad + 12; ++dy) {
+            Pixel bp = getPx(rgba, w, cx, cy + dy);
+            if (bp.g >= 150 && bp.r <= 50 && (int)bp.g - bp.r >= 110) {
+                int trueBot = cy + dy;
+                int topY = std::max(0, cy - rad);
+                cy = (topY + trueBot) / 2;
+                rad = std::clamp((trueBot - topY) / 2, 24, 36);
+            }
+        }
+    }
+
+    int innerR = std::max(17, rad - 3);
+    int bgColCnt = 0, pureWhiteBgCnt = 0, totIn = 0;
+    for (int dy = -innerR + 2; dy <= innerR - 2; dy += 2) {
+        for (int dx = -innerR + 2; dx <= innerR - 2; dx += 2) {
+            if (dx * dx + dy * dy > (innerR - 2) * (innerR - 2)) continue;
+            int pxX = cx + dx, pxY = cy + dy;
+            if (pxY < 0 || pxY >= h) continue;
+            totIn++;
+            Pixel p = getPx(rgba, w, pxX, pxY);
+            if (classifyBulbOuterPixel(p) == col || matchesBulbTintedInterior(p, col)) bgColCnt++;
+            else if (lumOf(p) >= 205 && std::min({p.r, p.g, p.b}) >= 190) pureWhiteBgCnt++;
+        }
+    }
+    // Two bold digits like `62` (`frame_000320`) + anti-aliased pink/mint halo take up ~58% of inner area,
+    // leaving ~42% pure `col` glass, whereas a white speed-limit sign has `bgColCnt == 0` and `pureWhiteBgCnt > 50%`!
+    if (totIn < 40 || bgColCnt * 100 < totIn * 32 || pureWhiteBgCnt * 100 > totIn * 40) return -1;
+
+    int sx0 = cx - innerR + 2, sx1 = cx + innerR - 2;
+    int sy0 = std::max(1, cy - 22), sy1 = std::min(h - 2, cy + 22);
+    if (sx1 - sx0 < 16 || sy1 - sy0 < 24) return -1;
+
+    auto isWhiteStroke = [&](int x, int y) -> bool {
+        int dx = x - cx, dy = y - cy;
+        if (dx * dx + dy * dy > (innerR - 1) * (innerR - 1)) return false;
+        Pixel p = getPx(rgba, w, x, y);
+        return lumOf(p) >= 158 && std::min({p.r, p.g, p.b}) >= 108;
+    };
+
+    int bw = sx1 - sx0 + 1;
+    std::vector<int> colCnt(bw, 0);
+    for (int x = sx0; x <= sx1; ++x) {
+        int c = 0;
+        for (int y = sy0; y <= sy1; ++y) if (isWhiteStroke(x, y)) c++;
+        colCnt[x - sx0] = c;
+    }
+
+    struct DSpan { int x0, x1, y0, y1; };
+    std::vector<DSpan> spans;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && colCnt[i] >= 2);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int dx0 = sx0 + st, dx1 = sx0 + i - 1;
+            if (dx1 - dx0 + 1 >= 3 && dx1 - dx0 + 1 <= 24) {
+                int dy0 = sy1, dy1 = sy0;
+                for (int y = sy0; y <= sy1; ++y) {
+                    int rh = 0;
+                    for (int x = dx0; x <= dx1; ++x) if (isWhiteStroke(x, y)) rh++;
+                    if (rh >= 2) { if (y < dy0) dy0 = y; if (y > dy1) dy1 = y; }
+                }
+                if (dy1 - dy0 + 1 >= 24 && dy1 - dy0 + 1 <= 42) {
+                    spans.push_back({dx0, dx1, dy0, dy1});
+                }
+            }
+            st = -1;
+        }
+    }
+    if (spans.empty() || spans.size() > 3) return -1;
+
+    if (spans.size() == 3) {
+        // 3-digit standalone circular countdown bubble (`100..199`, e.g. `(142)` in `s011532 f400`, `(101)` in `s104112 f5755`):
+        // Leading digit MUST be a narrow `'1'` (`w <= 10`), and all 3 digits share vertical baseline (`|y0 diff| <= 8, |y1 diff| <= 10`)!
+        if (spans[0].x1 - spans[0].x0 + 1 > 10) return -1;
+        int yMin = std::min({spans[0].y0, spans[1].y0, spans[2].y0});
+        int yMax = std::max({spans[0].y1, spans[1].y1, spans[2].y1});
+        if (yMax - yMin > 38) return -1;
+        if (std::abs(spans[1].y0 - spans[2].y0) > 10 || std::abs(spans[1].y1 - spans[2].y1) > 12) return -1;
+        spans[0].y0 = spans[1].y0 = spans[2].y0 = yMin;
+        spans[0].y1 = spans[1].y1 = spans[2].y1 = yMax;
+    } else if (spans.size() == 2) {
+        int yMin = std::min(spans[0].y0, spans[1].y0);
+        int yMax = std::max(spans[0].y1, spans[1].y1);
+        // Note: digit `'4'` lacks top horizontal bar `a` AND bottom horizontal bar `d`, so `'4'` is ~4px shorter on top and ~8px shorter on bottom (`49` in `frame_000407`)!
+        if (std::abs(spans[0].y0 - spans[1].y0) > 10 || std::abs(spans[0].y1 - spans[1].y1) > 12) return -1;
+        if (spans[1].x0 - spans[0].x1 > 16) return -1;
+        spans[0].y0 = spans[1].y0 = yMin;
+        spans[0].y1 = spans[1].y1 = yMax;
+    } else {
+        const auto& sp = spans[0];
+        if (sp.x1 - sp.x0 + 1 <= 9) {
+            int gapRows = 0;
+            for (int y = std::max(1, sp.y0 + 4); y <= sp.y1 - 4; ++y) {
+                bool any = false;
+                for (int x = sp.x0; x <= sp.x1; ++x) if (isWhiteStroke(x, y)) { any = true; break; }
+                if (!any) gapRows++;
+            }
+            if (gapRows >= 3) return -1; // Reject `!` warning bubble!
+        }
+        if (std::abs((sp.x0 + sp.x1) / 2 - cx) > 8) return -1;
+    }
+
+    int val = 0;
+    for (const auto& sp : spans) {
+        int d = decode7SegDigit(rgba, w, sp.x0, sp.y0, sp.x1, sp.y1);
+        if (d < 0) return -1;
+        val = val * 10 + d;
+    }
+    // 3) Real yellow traffic lights NEVER exceed 5 seconds in China/Amap (typically `3..1s`)!
+    //    Reject any standalone yellow bubble reading `> 9s` (`s012525 f308` where 3D golden waiting-zone arrows looked like `16`)!
+    if (col == LightColor::Yellow && val > 9) return -1;
+    return (val >= 1 && val <= 199) ? val : -1;
+}
+
+struct DetectedBulb {
+    LightColor color;
+    ArrowDir dir;
+    int cx, cy, rad;
+    int rightEdge;
+    bool carOccluded;
+    int bubbleSeconds = -1;
+    float dirConf = 1.0f;
+};
+
+void detectTrafficLights(const uint8_t* rgba, int w, int h, SceneMode mode, int turnCardBottomY,
+                         bool intervalCapsuleActive,
+                         std::vector<TrafficLightPhase>& outLights,
+                         std::vector<IntersectionLightGroup>& outGroups) {
+    outLights.clear();
+    outGroups.clear();
+    if (mode != SceneMode::AmapNavigating && mode != SceneMode::AmapCruise) return;
+
+    std::vector<DetectedBulb> bulbs;
+
+    const int maxScanY = (mode == SceneMode::AmapNavigating) ? 632 : 665;
+    for (int y = 10; y <= maxScanY; y += 6) {
+        for (int x = 220; x <= 1788; x += 6) {
+            if (isInsideFixedAmapUiChrome(x, y, mode, turnCardBottomY, intervalCapsuleActive)) continue;
+
+            LightColor col = classifyBulbOuterPixel(getPx(rgba, w, x, y));
+            if (col == LightColor::None) continue;
+
+            bool dup = false;
+            for (const auto& b : bulbs) {
+                if (std::abs(x - b.cx) <= b.rad + 10 && std::abs(y - b.cy) <= b.rad + 10) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            int minX = x, maxX = x, minY = y, maxY = y;
+            for (int iter = 0; iter < 3; ++iter) {
+                int midX = (minX + maxX) / 2;
+                int midY = (minY + maxY) / 2;
+                int nx0 = 9999, nx1 = -1, ny0 = 9999, ny1 = -1, colHits = 0;
+                int winR = (iter == 0) ? 38 : 34;
+                for (int sy = std::max(0, midY - winR); sy <= std::min(h - 10, midY + winR); sy += 2) {
+                    for (int sx = std::max(150, midX - winR); sx <= std::min(w - 10, midX + winR); sx += 2) {
+                        if (iter > 0 && ((sx - midX) * (sx - midX) + (sy - midY) * (sy - midY) > 34 * 34)) continue;
+                        Pixel sp = getPx(rgba, w, sx, sy);
+                        // Exclude 3D cyan-mint route ribbon (`sp.b >= 130 && sp.g - sp.b < 76`, e.g. `(15,196,139)` in `session_012525/frame_000032`)
+                        // from expanding green bulb bbox!
+                        if (classifyBulbOuterPixel(sp) == col &&
+                            !(col == LightColor::Green && sp.b >= 130 && (int)sp.g - (int)sp.b < 76)) {
+                            colHits++;
+                            if (sx < nx0) nx0 = sx;
+                            if (sx > nx1) nx1 = sx;
+                            if (sy < ny0) ny0 = sy;
+                            if (sy > ny1) ny1 = sy;
+                        } else if (matchesBulbTintedInterior(sp, col) &&
+                                   !(col == LightColor::Green && sp.b >= 135 && (int)sp.g - (int)sp.b < 70)) {
+                            colHits++;
+                            // Compact dual-panel red bulbs (`s082838 f803..805` & `s102747 f367` in Cruise mode where `R = 90..150`) have tinted interior pixels,
+                            // whereas in Navigating mode (`s094106 f243` `[116 ←]`), red LED glow on the capsule digits to the left of the bulb also has `R ~ 95..140`
+                            // and would pull `minX` 16px LEFT into `'6'`! Only expand bbox on dark-crimson interior when `colHits` of outer red is compact (`Cruise`)!
+                            if ((mode == SceneMode::AmapCruise && col == LightColor::Red &&
+                                 sp.r >= 88 && (int)sp.r - (int)sp.g >= 45 && (int)sp.r - (int)sp.b >= 28) ||
+                                (col == LightColor::Green && ny0 <= 12 &&
+                                 sp.g >= 98 && sp.r <= 36 && (int)sp.g - (int)sp.r >= 70 && (int)sp.g - (int)sp.b >= 28)) {
+                                if (sx < nx0) nx0 = sx;
+                                if (sx > nx1) nx1 = sx;
+                                if (sy < ny0) ny0 = sy;
+                                if (sy > ny1) ny1 = sy;
+                            }
+                        }
+                    }
+                }
+                int minReqHits = (ny0 <= 12) ? 55 : 88;
+                if (colHits < minReqHits || nx1 < nx0) { minX = maxX; break; }
+                minX = nx0; maxX = nx1; minY = ny0; maxY = ny1;
+            }
+
+            int bw = maxX - minX + 1;
+            int bh = maxY - minY + 1;
+            // For green circular bubbles (`frame_000406` `(14)`) AND green capsule/dual bulbs (`session_012525/frame_000025`, `s094036/f511, f811..812, f1127..1132, f1032`, `s082838/f808..834`, `s094106/f1237`),
+            // the bottom glass/rim transitions through dark emerald `(11,110,69)` (`G - B ~ 33..45`) to cyan rim `(19,205,180)` (`G - B >= 12`, `B = 150..185`), so scan up to `+36px` below `maxY` (`bh >= 28`)!
+            if (col == LightColor::Green && bw >= 48 && bw <= 78 && bh >= 28 && bh < bw - 2 && maxY + 36 < h) {
+                int midX = (minX + maxX) / 2;
+                int scanEnd = std::min(h - 2, maxY + 36);
+                for (int sy = maxY + 1; sy <= scanEnd; ++sy) {
+                    bool botRim = false;
+                    for (int ox : {0, -12, 12}) {
+                        Pixel bp = getPx(rgba, w, std::clamp(midX + ox, 0, w - 1), sy);
+                        if ((bp.g >= 150 && bp.r <= 50 && (int)bp.g - bp.r >= 110 && (int)bp.g - bp.b >= 12) ||
+                            (bp.g >= 100 && bp.r <= 38 && (int)bp.g - bp.r >= 75 && (int)bp.g - bp.b >= 24)) {
+                            botRim = true;
+                            break;
+                        }
+                    }
+                    if (botRim) {
+                        Pixel pDeep = getPx(rgba, w, midX, std::min(h - 1, sy + 10));
+                        bool continuesRibbon = (pDeep.g >= 150 && pDeep.r <= 55 && (int)pDeep.g - pDeep.r >= 105 && (int)pDeep.g - pDeep.b >= 25);
+                        if (!continuesRibbon && (sy - minY + 1) <= bw + 8) maxY = sy;
+                    }
+                }
+                bh = maxY - minY + 1;
+            }
+            bool topEdgeClipped = (minY <= 12 && bw >= 44 && bw <= 78 && bh >= 24 && bh <= 72);
+            bool carOccludedCrescent = (!topEdgeClipped && minY >= 415 &&
+                ((bh >= 44 && bh <= 78 && bw >= 12 && bw <= 62 && std::abs(bw - bh) > 8) ||
+                 (minY >= 575 && bw >= 40 && bw <= 78 && bh >= 22 && bh <= 52)));
+            // Reject congestion route ribbons (`RGB ~ 104,51,47` or `(216,46,39)` behind CarPlay's 3D ego car icon at `y >= 575`):
+            // When `minY >= 575 && bh < 46`, a genuine car-occluded traffic-light bulb MUST have an enclosed dark capsule tray
+            // immediately to its left or right (`[58 🔴↑]` or `[🔴↑ 58]`), NEVER open dark map asphalt!
+            if (carOccludedCrescent && minY >= 575 && bh < 46) {
+                int probeCy = minY + bh / 2;
+                auto hasBoundedSideTray = [&](int px) -> bool {
+                    if (px < 160 || px >= w - 20) return false;
+                    if (!isCapsuleDarkBg(getPx(rgba, w, px, probeCy))) return false;
+                    bool topRim = false, botRim = false;
+                    for (int dy = 12; dy <= 38; ++dy) {
+                        if (probeCy - dy >= 0 && lumOf(getPx(rgba, w, px, probeCy - dy)) >= 115) topRim = true;
+                        if (probeCy + dy < h && lumOf(getPx(rgba, w, px, probeCy + dy)) >= 115) botRim = true;
+                    }
+                    return topRim && botRim;
+                };
+                if (!hasBoundedSideTray(minX - 24) && !hasBoundedSideTray(maxX + 24)) continue;
+            }
+            if (!topEdgeClipped && !carOccludedCrescent &&
+                (bw < 44 || bw > 78 || bh < 44 || bh > 78 || std::abs(bw - bh) > 14)) continue;
+
+            int rad = topEdgeClipped ? std::clamp(bw / 2, 26, 36)
+                    : (carOccludedCrescent ? std::clamp(std::max(bw, bh) / 2, 28, 35) : ((bw + bh) / 4));
+            int cx = carOccludedCrescent ? (maxX - rad) : ((minX + maxX) / 2);
+            int cy = topEdgeClipped ? std::max(14, maxY - rad)
+                   : ((minY >= 575 && bh < 46) ? (minY + rad) : ((minY + maxY) / 2));
+            // In Cruise mode, reject far-off-road parallel-street capsules in the extreme left/right map margins (`cx < 480 || cx > 1640`,
+            // e.g. `s082838 f910` `(259, 563)` ~850px left of car, and `s082838 f839` `(1676, 233)` ~530px right of road near `停车推荐`)!
+            if (mode == SceneMode::AmapCruise && (cx < 480 || cx > 1640)) continue;
+
+            if (col == LightColor::Green && cy >= 400 && maxX + 55 < w) {
+                int trueMaxX = maxX;
+                for (int sx = minX + 12; sx <= std::min(w - 20, maxX + 36); ++sx) {
+                    int darkCenter = 0;
+                    bool anyRimGreen = false;
+                    for (int sy = std::max(10, cy - 14); sy <= std::min(h - 10, cy + 14); sy += 4) {
+                        Pixel sp = getPx(rgba, w, sx, sy);
+                        if (isCapsuleDarkBg(sp)) darkCenter++;
+                        if (classifyBulbOuterPixel(sp) == col && (int)sp.g - (int)sp.b >= 36) {
+                            anyRimGreen = true;
+                        }
+                    }
+                    if (anyRimGreen) {
+                        trueMaxX = sx;
+                    } else if (sx > maxX - 6 && darkCenter >= 5) {
+                        break;
+                    }
+                }
+
+                int rightCapHits = 0, rightCapTot = 0;
+                for (int sy = std::max(0, cy - 16); sy <= std::min(h - 2, cy + 16); sy += 4) {
+                    for (int sx = trueMaxX + 8; sx <= std::min(w - 2, trueMaxX + 72); sx += 6) {
+                        rightCapTot++;
+                        if (isCapsuleDarkBg(getPx(rgba, w, sx, sy))) rightCapHits++;
+                    }
+                }
+                if (rightCapTot > 0 && rightCapHits * 100 / rightCapTot >= 60) {
+                    // Verify bounded capsule top & bottom bright pill outline (`lum >= 115`) so open dark road asphalt NEVER triggers `carOccludedCrescent`!
+                    int probeX = std::min(w - 4, trueMaxX + 26);
+                    int capTop = -1, capBot = -1;
+                    bool hasBrightTopRim = false, hasBrightBotRim = false;
+                    for (int sy = cy; sy >= std::max(8, cy - 42); --sy) {
+                        Pixel sp = getPx(rgba, w, probeX, sy);
+                        if (isCapsuleDarkBg(sp)) capTop = sy;
+                        else if (lumOf(sp) >= 115) { hasBrightTopRim = true; break; }
+                    }
+                    for (int sy = cy; sy <= std::min(h - 2, cy + 42); ++sy) {
+                        Pixel sp = getPx(rgba, w, probeX, sy);
+                        if (isCapsuleDarkBg(sp)) capBot = sy;
+                        else if (lumOf(sp) >= 115) { hasBrightBotRim = true; break; }
+                    }
+                    if (capTop >= 0 && capBot >= 0 && capBot - capTop >= 38 && capBot - capTop <= 72 &&
+                        (hasBrightTopRim || hasBrightBotRim)) {
+                        maxX = trueMaxX;
+                        cy = (capTop + capBot) / 2;
+                        rad = std::clamp((capBot - capTop + 4) / 2, 28, 35);
+                        cx = maxX - rad;
+                        int leftBulbGreen = 0;
+                        for (int dy = -12; dy <= 12; dy += 6) {
+                            Pixel lp = getPx(rgba, w, std::max(0, cx - rad / 2), std::clamp(cy + dy, 0, h - 1));
+                            if (classifyBulbOuterPixel(lp) == col || matchesBulbTintedInterior(lp, col)) leftBulbGreen++;
+                        }
+                        if (leftBulbGreen <= 2) {
+                            carOccludedCrescent = true;
+                        }
+                        for (const auto& b : bulbs) {
+                            if (std::abs(cx - b.cx) <= 34 && std::abs(cy - b.cy) <= 34) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                    } else if (carOccludedCrescent) {
+                        continue; // Reject unbounded dark asphalt!
+                    }
+                } else if (carOccludedCrescent) {
+                    continue;
+                }
+            }
+            if (isInsideFixedAmapUiChrome(cx, cy, mode, turnCardBottomY, intervalCapsuleActive)) continue;
+            if (mode == SceneMode::AmapNavigating && cx >= 830 && cx <= 1004 && cy <= 158) continue;
+            if (cx < 160 || cx >= 1790 || cy >= h - 18) continue;
+
+            // Reject solid red `多人被拍` / `应急车道` horizontal warning banners (`f3214 @(1787,376)` & `f3551 @(1564,104)`)
+            // AND `下轮 ↑153` dark-crimson next-cycle sub-rows attached underneath a primary green/yellow traffic-light capsule (`s104112 f0885 @(1477,340)`):
+            if (col == LightColor::Red) {
+                int maxRedRow = 0;
+                for (int dy : {-18, -14, 14, 18}) {
+                    int rr = 0;
+                    for (int dx = -44; dx <= 44; dx += 8) {
+                        Pixel p = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), std::clamp(cy + dy, 0, h - 1));
+                        if (p.r >= 185 && p.g <= 48 && p.b <= 48 && (int)p.r - (int)p.g >= 140) rr++;
+                    }
+                    if (rr > maxRedRow) maxRedRow = rr;
+                }
+                if (maxRedRow >= 6) continue;
+
+                // Check if this red candidate is the lower `下轮 🔴↑153` preview row directly beneath a primary Green/Yellow capsule (`cy - 88 .. cy - 26`)!
+                if (cy >= 48) {
+                    int upperGreenYellow = 0;
+                    for (int uy = std::max(4, cy - 88); uy <= cy - 26; uy += 6) {
+                        for (int ux = std::max(160, cx - 80); ux <= std::min(w - 10, cx + 40); ux += 8) {
+                            LightColor uc = classifyBulbOuterPixel(getPx(rgba, w, ux, uy));
+                            if (uc == LightColor::Green || uc == LightColor::Yellow) upperGreenYellow++;
+                        }
+                    }
+                    int maroonWideCols = 0;
+                    for (int dx = -56; dx <= 56; dx += 8) {
+                        Pixel mp = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), std::clamp(cy + 10, 0, h - 1));
+                        if (mp.r >= 60 && mp.r <= 125 && mp.g <= 24 && mp.b <= 30 && (int)mp.r - mp.g >= 45) maroonWideCols++;
+                    }
+                    if (upperGreenYellow >= 6 || maroonWideCols >= 8) continue;
+                }
+            }
+
+            // Reject rectangular green highway gantry guide signs (`[Sxx 出口指路牌]`):
+            if (col == LightColor::Green) {
+                int flatSignTeal = 0, discSamples = 0;
+                for (int dy = -22; dy <= 22; dy += 4) {
+                    if (cy + dy < 2 || cy + dy >= h - 2) continue;
+                    for (int dx = -22; dx <= 22; dx += 4) {
+                        if (dx * dx + dy * dy > 23 * 23) continue;
+                        discSamples++;
+                        Pixel gp = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), cy + dy);
+                        if (gp.b >= 122 && gp.g >= 155 && gp.g <= 198 && gp.r <= 58 && (int)gp.g - (int)gp.b <= 58) {
+                            flatSignTeal++;
+                        }
+                    }
+                }
+                if (discSamples > 0 && flatSignTeal * 100 / discSamples >= 42) {
+                    int neutralCapL = 0, neutralCapR = 0;
+                    for (int dx = 38; dx <= 80; dx += 7) {
+                        Pixel pl = getPx(rgba, w, std::max(0, cx - dx), std::clamp(cy, 4, h - 5));
+                        Pixel pr = getPx(rgba, w, std::min(w - 1, cx + dx), std::clamp(cy, 4, h - 5));
+                        if (lumOf(pl) <= 78 && (int)pl.b - (int)pl.r <= 34 && (int)pl.g - (int)pl.r <= 24) neutralCapL++;
+                        if (lumOf(pr) <= 78 && (int)pr.b - (int)pr.r <= 34 && (int)pr.g - (int)pr.r <= 24) neutralCapR++;
+                    }
+                    if (neutralCapL < 4 && neutralCapR < 4) continue;
+                }
+            }
+
+            // Reject hollow rings, ego-car rear roof/taillights (`f2203, f2508`, `fillPct <= 17%`), and red `'X'` closed-lane marks:
+            // Every genuine luminous bulb (`!carOccludedCrescent`) has `>= 24%` colored disc fill inside `r <= 21`!
+            if (!carOccludedCrescent) {
+                int discHits = 0, discTot = 0;
+                for (int dy = -20; dy <= 20; dy += 4) {
+                    if (cy + dy < 2 || cy + dy >= h - 2) continue;
+                    for (int dx = -20; dx <= 20; dx += 4) {
+                        if (dx * dx + dy * dy > 21 * 21) continue;
+                        discTot++;
+                        Pixel dp = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), cy + dy);
+                        if (classifyBulbOuterPixel(dp) == col || matchesBulbTintedInterior(dp, col)) discHits++;
+                    }
+                }
+                if (discTot > 0 && discHits * 100 / discTot < 24) continue;
+            }
+
+            // 1b) Reject 3D green/red route ribbons on the road AND multi-bulb vertical poles (`frame_000430`, `frame_000615`):
+            //     For `cy >= 400` where the bulb sits beside the green route ribbon on the left, probe above/below at `maxX - 14` (right side of bulb, away from route ribbon!).
+            //     Note: NEVER mistake white/silver road zebra markings (`lum >= 125, max-min <= 30` in `s094036 f580..586` `(162,172,176)`) for a colored route ribbon —
+            //     `matchesBulbTintedInterior` has a grey-halo fallback (`max-min <= 42`), so use `matchesStrongBulbColor` (strictly chromatic!) for `pAbove`/`pBelow`/`pRightOut`/`pLeftOut`!
+            auto matchesStrongBulbColor = [&](Pixel p) -> bool {
+                if (col == LightColor::Green && p.b >= 140 && (int)p.g - (int)p.b < 72) return false;
+                if (classifyBulbOuterPixel(p) == col) return true;
+                switch (col) {
+                    case LightColor::Red:    return p.r >= 95 && p.r > p.g + 42 && p.r > p.b + 42 && p.g <= 115 && p.b <= 115;
+                    case LightColor::Green:  return p.g >= 92 && p.g > p.r + 34 && p.g > p.b + 8 && p.r <= 115;
+                    case LightColor::Yellow: return p.r >= 115 && p.g >= 68 && p.b <= 95 && (int)p.r - (int)p.g >= 34 && p.r > p.b + 48;
+                    default: return false;
+                }
+            };
+            if (maxX + 6 < w) {
+                Pixel pRightOut = getPx(rgba, w, maxX + 6, cy);
+                bool rightIsRibbon = (col == LightColor::Green && pRightOut.b >= 122 && (int)pRightOut.g - (int)pRightOut.b < 42);
+                if (!isCapsuleDarkBg(pRightOut) && !rightIsRibbon && matchesStrongBulbColor(pRightOut)) continue;
+                // Also reject wide horizontal red warning banners (`s012525 f395..405` `[多人被拍 60米 🚦 车道]` where a white
+                // circle inside the banner split the red pill into left & right red halves separated by `55..85px` of white circle!).
+                // Note: NEVER mistake red anti-aliased LED glow inside a dark right-side capsule (`s011532 f628` `[🔴↑ 101]` where `'1'` at
+                // `maxX + 26` is `(133,56,64)` surrounded by `isCapsuleDarkBg` at `maxX + 14` & `maxX + 38`!) for a solid red warning banner
+                // (a genuine red banner is bright solid red `p.r >= 155 && p.r > p.g + 65 && p.r > p.b + 65`)!
+                if (col == LightColor::Red && maxX + 42 < w && minX >= 42) {
+                    int redBannerOut = 0;
+                    for (int ox : {-38, -26, -14, 14, 26, 38}) {
+                        int tx = (ox < 0) ? (minX + ox) : (maxX + ox);
+                        if (tx >= 0 && tx < w) {
+                            Pixel bp = getPx(rgba, w, tx, cy);
+                            if (bp.r >= 155 && bp.r > bp.g + 65 && bp.r > bp.b + 65 && bp.g <= 95 && bp.b <= 95) {
+                                redBannerOut++;
+                            }
+                        }
+                    }
+                    if (redBannerOut >= 2) continue;
+                }
+            }
+            if (!carOccludedCrescent && !topEdgeClipped && cy < 400 && minX - 6 >= 0) {
+                Pixel pLeftOut = getPx(rgba, w, minX - 6, cy);
+                if (!isCapsuleDarkBg(pLeftOut) && !(col == LightColor::Green && pLeftOut.b >= 140) && matchesStrongBulbColor(pLeftOut)) continue;
+            }
+            // Reject wide dark-crimson congestion road ribbons (`s104112 f2756` `@(1345,598)` where both left `minX-10` AND right `maxX+10`
+            // are dark maroon `R >= 92 && R - G >= 38 && R - B >= 38` instead of neutral dark capsule grey `|R - B| <= 24`!):
+            if (col == LightColor::Red && cy >= 400 && minX >= 14 && maxX + 14 < w) {
+                Pixel pL = getPx(rgba, w, minX - 10, cy);
+                Pixel pR = getPx(rgba, w, maxX + 10, cy);
+                bool maroonL = (pL.r >= 90 && (int)pL.r - (int)pL.g >= 36 && (int)pL.r - (int)pL.b >= 36);
+                bool maroonR = (pR.r >= 90 && (int)pR.r - (int)pR.g >= 36 && (int)pR.r - (int)pR.b >= 36);
+                if (maroonL && maroonR) continue;
+            }
+            int vCheckX = (carOccludedCrescent || (col == LightColor::Green && cy >= 400)) ? (maxX - 14) : cx;
+            if (cy - rad - 10 >= 0) {
+                Pixel pAbove = getPx(rgba, w, vCheckX, cy - rad - 10);
+                if (matchesStrongBulbColor(pAbove)) {
+                    bool savedByCapsule = false;
+                    // Only save a genuine traffic-light capsule when `minX - 36` is an ENCLOSED dark capsule (`topRim && botRim`),
+                    // NEVER open dark map asphalt next to a vertical red congestion ribbon (`s104112 f2756` `@(1320,632)`)!
+                    if (col == LightColor::Red && cy - rad - 28 >= 0 && minX - 70 >= 0) {
+                        Pixel pFarAbove = getPx(rgba, w, vCheckX, cy - rad - 28);
+                        if (!matchesStrongBulbColor(pFarAbove) && isCapsuleDarkBg(getPx(rgba, w, minX - 36, cy))) {
+                            bool tRim = false, bRim = false;
+                            for (int dy = 14; dy <= 38; ++dy) {
+                                if (cy - dy >= 0 && lumOf(getPx(rgba, w, minX - 36, cy - dy)) >= 115) tRim = true;
+                                if (cy + dy < h && lumOf(getPx(rgba, w, minX - 36, cy + dy)) >= 115) bRim = true;
+                            }
+                            if (tRim && bRim) savedByCapsule = true;
+                        }
+                    }
+                    if (!savedByCapsule) continue;
+                }
+            }
+            if (cy + rad + 12 < h) {
+                Pixel pBelow = getPx(rgba, w, vCheckX, cy + rad + 12);
+                if (!isCapsuleDarkBg(pBelow) && matchesStrongBulbColor(pBelow)) {
+                    continue;
+                }
+            }
+
+            // 2) Reject hollow white speed-limit rings AND cyan-blue 3D lane chevrons (`frame_000426` where center is light blue `181,214,232`):
+            //    Note: standalone circular countdown bubbles (`(62)` in `frame_000320`) have thick white digits covering up to 5 of the 8 `0.58 * rad` probes,
+            //    so also count `0.78 * rad` outer glass ring (`tintedOuterHits`) while still rejecting white speed-limit interiors (`whiteBgHits >= 5`)!
+            if (!carOccludedCrescent && !topEdgeClipped) {
+                int tintedHits = 0, tintedOuterHits = 0, whiteBgHits = 0, cyanRoadHits = 0;
+                int rCheck = (int)(rad * 0.58f);
+                int rOuter = std::max(rCheck + 2, (int)(rad * 0.80f));
+                static constexpr int kCos8[8] = {100, 71, 0, -71, -100, -71, 0, 71};
+                static constexpr int kSin8[8] = {0, 71, 100, 71, 0, -71, -100, -71};
+                for (int k = 0; k < 8; ++k) {
+                    Pixel sp = getPx(rgba, w, cx + (rCheck * kCos8[k]) / 100, cy + (rCheck * kSin8[k]) / 100);
+                    Pixel op = getPx(rgba, w, std::clamp(cx + (rOuter * kCos8[k]) / 100, 0, w - 1),
+                                              std::clamp(cy + (rOuter * kSin8[k]) / 100, 0, h - 1));
+                    if (classifyBulbOuterPixel(sp) == col || matchesBulbTintedInterior(sp, col)) tintedHits++;
+                    else if (lumOf(sp) >= 200 && std::min({sp.r, sp.g, sp.b}) >= 185) whiteBgHits++;
+                    if (classifyBulbOuterPixel(op) == col || matchesBulbTintedInterior(op, col)) tintedOuterHits++;
+                    if (col == LightColor::Green && (int)sp.b - (int)sp.g >= 8 &&
+                        !(lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 180)) {
+                        cyanRoadHits++;
+                    }
+                }
+                int diagColCorners = 0;
+                for (int dyS : {-1, 1}) {
+                    for (int dxS : {-1, 1}) {
+                        Pixel cp = getPx(rgba, w, std::clamp(cx + dxS * (rad - 1), 0, w - 1),
+                                                  std::clamp(cy + dyS * (rad - 1), 0, h - 1));
+                        // Ignore white/grey leader lines (`s094106 f414, f447, f485, f586`) and 3D cyan-mint navigation route ribbons (`B >= 130 && G - B < 76`) at diagonal corners!
+                        if ((classifyBulbOuterPixel(cp) == col && !(col == LightColor::Green && cp.b >= 130 && (int)cp.g - (int)cp.b < 76)) ||
+                            (matchesBulbTintedInterior(cp, col) && !(col == LightColor::Green && cp.b >= 135 && (int)cp.g - (int)cp.b < 70))) {
+                            diagColCorners++;
+                        }
+                    }
+                }
+                if ((tintedHits < 4 && (tintedOuterHits < 6 || whiteBgHits >= 6)) ||
+                    cyanRoadHits >= 2 || diagColCorners >= 3) continue;
+            }
+
+            for (const auto& b : bulbs) {
+                if (std::abs(cx - b.cx) <= 34 && std::abs(cy - b.cy) <= 34) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            ArrowDir dir = ArrowDir::Straight;
+            int bubbleSeconds = -1;
+            float dirConf = 0.85f;
+            if (carOccludedCrescent) {
+                int darkCnt = 0, totCnt = 0;
+                for (int sy = std::max(0, cy - rad + 10); sy <= std::min(h - 2, cy + rad - 10); sy += 3) {
+                    for (int sx = maxX + 4; sx <= std::min(w - 2, maxX + 75); sx += 3) {
+                        totCnt++;
+                        if (isCapsuleDarkBg(getPx(rgba, w, sx, sy))) darkCnt++;
+                    }
+                }
+                if (totCnt == 0 || darkCnt * 100 / totCnt < 55) continue;
+                dir = ArrowDir::Straight;
+                dirConf = 0.30f;
+            } else if (topEdgeClipped) {
+                // Top-edge clipped bulb (`frame_000611..000613` `[ 26..24 🔴↑ ]`, `frame_000453..000466` `[ 🟢← 40..30 ]`, or standalone bubble `frame_000433..000438` `(60..55)` at `y = 0..66`):
+                bool hasSideCap = false;
+                for (int side : {-1, 1}) {
+                    int sx0 = (side < 0) ? (minX - 74) : (maxX + 8);
+                    int sx1 = (side < 0) ? (minX - 8)  : (maxX + 74);
+                    int dHits = 0, tot = 0, botRim = 0;
+                    for (int sx = sx0; sx <= sx1; sx += 6) {
+                        if (sx < 0 || sx >= w) continue;
+                        for (int sy = 4; sy <= std::max(8, maxY - 6); sy += 4) {
+                            tot++;
+                            if (isCapsuleDarkBg(getPx(rgba, w, sx, sy))) dHits++;
+                        }
+                        for (int dr = -4; dr <= 5; ++dr) {
+                            if (lumOf(getPx(rgba, w, sx, std::clamp(maxY + dr, 0, h - 1))) >= 90) { botRim++; break; }
+                        }
+                    }
+                    int digX0 = (side < 0) ? (cx - rad - 110) : (cx + rad + 6);
+                    int digX1 = (side < 0) ? (cx - rad - 6)   : (cx + rad + 108);
+                    if (tot > 0 && dHits * 100 / tot >= 55 &&
+                        (botRim >= 4 || read7SegNumberInBox(rgba, w, h, digX0, 0, digX1, std::min(h - 1, maxY + 4)) >= 0)) {
+                        hasSideCap = true;
+                    }
+                }
+                // Evaluate `readCircularBubbleSeconds` FIRST even for top-clipped standalone circular bubbles (`s094106 f377` `(53)` at `y=0..56`
+                // over dark night sky where `hasSideCap` saw dark sky on the side and misread `(53)` as `[→ 66]`)!
+                int bSecTop = readCircularBubbleSeconds(rgba, w, h, cx, std::max(26, maxY - rad + 2), rad, col);
+                if (bSecTop >= 0) {
+                    int sR = read7SegNumberInBox(rgba, w, h, cx + rad + 6, 0, cx + rad + 106, std::min(h - 1, maxY + 4));
+                    int sL = read7SegNumberInBox(rgba, w, h, cx - rad - 108, 0, cx - rad - 6, std::min(h - 1, maxY + 4));
+                    if (sR < 0 && sL < 0) {
+                        dir = ArrowDir::Circle;
+                        bubbleSeconds = bSecTop;
+                        dirConf = 0.75f;
+                    }
+                }
+                if (bubbleSeconds < 0 && !hasSideCap) {
+                    continue;
+                } else if (bubbleSeconds < 0) {
+                    int cyCenter = std::max(14, maxY - rad);
+                    bool fullOk = (cyCenter >= 26) && classifyBulbArrow(rgba, w, cx, cyCenter, rad, dir, &dirConf, mode);
+                    if (!fullOk) {
+                        int stemHits = 0, lowerCenterStem = 0, lowerOuterPx = 0, leftWing = 0, rightWing = 0, maxMidHRun = 0, maxAnyHRun = 0;
+                        int leftLowHead = 0, rightLowHead = 0;
+                        int shaftStartY = std::max(10, cyCenter + 5);
+                        int midCutY = std::max(0, cyCenter - 16);
+                        int minMidWhiteX = 9999, maxMidWhiteX = -1;
+                        for (int sy = 0; sy <= std::max(8, maxY - 5); ++sy) {
+                            int run = 0;
+                            for (int dx = -rad + 6; dx <= rad - 6; ++dx) {
+                                Pixel sp = getPx(rgba, w, std::clamp(cx + dx, 0, w - 1), sy);
+                                if (lumOf(sp) >= 180 && sp.b >= 145) {
+                                    run++;
+                                    if (run > maxAnyHRun) maxAnyHRun = run;
+                                    if (sy >= midCutY && sy <= cyCenter + 5 && run > maxMidHRun) maxMidHRun = run;
+                                    if (sy <= cyCenter + 8) {
+                                        if (dx < minMidWhiteX) minMidWhiteX = dx;
+                                        if (dx > maxMidWhiteX) maxMidWhiteX = dx;
+                                    }
+                                    if (std::abs(dx) <= 4) {
+                                        stemHits++;
+                                        if (sy >= shaftStartY) lowerCenterStem++;
+                                    } else if (sy >= shaftStartY + 3 && std::abs(dx) >= 8) {
+                                        lowerOuterPx++;
+                                    }
+                                    if (dx <= -3) { leftWing++; if (sy >= cyCenter + 2) leftLowHead++; }
+                                    else if (dx >= 3) { rightWing++; if (sy >= cyCenter + 2) rightLowHead++; }
+                                } else {
+                                    run = 0;
+                                }
+                            }
+                        }
+                        dirConf = 0.78f;
+                        if (lowerCenterStem >= 14 && lowerOuterPx <= 8 && stemHits >= 24 && maxAnyHRun <= 22) {
+                            dir = ArrowDir::Straight;
+                        } else if ((maxMidHRun >= 20 || (maxAnyHRun >= 20 && lowerCenterStem <= 12)) && lowerCenterStem < 16) {
+                            // Measure vertical white span at the LEFT tip (`minMidWhiteX + 4..7`) vs RIGHT tip (`maxMidWhiteX - 7..4`):
+                            // Left arrow `←` has flared vertical wings on the LEFT (`leftTipV >> rightTipV`), while Right arrow `→` has flared wings on the RIGHT!
+                            int leftTipV = 0, rightTipV = 0;
+                            if (maxMidWhiteX > minMidWhiteX + 12) {
+                                for (int sy = 0; sy <= std::max(8, maxY - 5); ++sy) {
+                                    bool lOn = false, rOn = false;
+                                    for (int ox = 2; ox <= 6; ++ox) {
+                                        Pixel pl = getPx(rgba, w, std::clamp(cx + minMidWhiteX + ox, 0, w - 1), sy);
+                                        Pixel pr = getPx(rgba, w, std::clamp(cx + maxMidWhiteX - ox, 0, w - 1), sy);
+                                        if (lumOf(pl) >= 180 && pl.b >= 145) lOn = true;
+                                        if (lumOf(pr) >= 180 && pr.b >= 145) rOn = true;
+                                    }
+                                    if (lOn) leftTipV++;
+                                    if (rOn) rightTipV++;
+                                }
+                            }
+                            dir = (leftTipV >= rightTipV) ? ArrowDir::Left : ArrowDir::Right;
+                        } else if (stemHits >= 26) {
+                            dir = ArrowDir::Straight;
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                // Evaluate `readCircularBubbleSeconds` FIRST for standalone circular countdown bubbles (`(67)` in `s094036 f315`, `(48)` in `s082838 f589`)!
+                // Over night skyline buildings (`f315`), `classifyBulbArrow` can otherwise mistake `(67)`'s vertical white digit stems for `ArrowDir::Circle` (`bSec == -1`),
+                // whereas a genuine arrow/gloss capsule (`[23 🔴]`, `[↑ 36]`) NEVER decodes a valid 2-digit/centered 7-seg number inside the colored circle!
+                int bSecPre = readCircularBubbleSeconds(rgba, w, h, cx, cy, rad, col);
+                if (bSecPre >= 0) {
+                    auto validSideCapSec = [&](int sx0, int sx1) -> int {
+                        int sv = read7SegNumberInBox(rgba, w, h, sx0, std::max(0, cy - rad + 1), sx1, std::min(h - 1, cy + rad - 1));
+                        if (sv >= 10) return sv;
+                        if (sv >= 0) {
+                            // Verify real horizontal capsule border before letting a single-digit side read override a verified 7-seg bubble (`s094106 f912` where `'终'` pin on right read `7` next to `(8)` bubble!)
+                            int darkH = 0, totH = 0, topR = 0, botR = 0;
+                            for (int sx = sx0 + 8; sx <= sx1 - 12; sx += 6) {
+                                if (sx < 0 || sx >= w) continue;
+                                for (int sy = std::max(0, cy - rad + 8); sy <= std::min(h - 2, cy + rad - 8); sy += 4) {
+                                    totH++;
+                                    if (isCapsuleDarkBg(getPx(rgba, w, sx, sy))) darkH++;
+                                }
+                                bool tHit = false, bHit = false;
+                                for (int dr = -4; dr <= 4; ++dr) {
+                                    int midLum = lumOf(getPx(rgba, w, sx, std::clamp(cy, 0, h - 1)));
+                                    int tl = lumOf(getPx(rgba, w, sx, std::clamp(cy - rad + dr, 0, h - 1)));
+                                    int bl = lumOf(getPx(rgba, w, sx, std::clamp(cy + rad + dr, 0, h - 1)));
+                                    if (tl >= 75 && tl >= midLum + 18) tHit = true;
+                                    if (bl >= 68 && bl >= midLum + 16) bHit = true;
+                                }
+                                if (tHit) topR++;
+                                if (bHit) botR++;
+                            }
+                            if (totH == 0 || darkH * 100 / totH < 65 || topR < 4 || botR < 4) return -1;
+                        }
+                        return sv;
+                    };
+                    int sideSecR = validSideCapSec(cx + rad + 6, cx + rad + 106);
+                    int sideSecL = validSideCapSec(cx - rad - 108, cx - rad - 6);
+                    if (sideSecR < 0 && sideSecL < 0) {
+                        dir = ArrowDir::Circle;
+                        bubbleSeconds = bSecPre;
+                        dirConf = 0.75f;
+                    }
+                }
+                if (bubbleSeconds < 0 && !classifyBulbArrow(rgba, w, cx, cy, rad, dir, &dirConf, mode)) {
+                    {
+                        auto hasRealHorizontalCapsule = [&](int sideSign) -> bool {
+                            if (mode == SceneMode::AmapNavigating && sideSign < 0 && cx <= 1055 && cy <= 175) return false;
+                            int xStart = (sideSign < 0) ? (minX - 82) : (maxX + 8);
+                            int xEnd   = (sideSign < 0) ? (minX - 8)  : (maxX + 82);
+                            int darkHits = 0, tot = 0, topRim = 0, botRim = 0, roadStripeCols = 0;
+                            for (int sx = xStart; sx <= xEnd; sx += 6) {
+                                if (sx < 0 || sx >= w) continue;
+                                int colBright = 0;
+                                for (int sy = std::max(0, cy - rad + 8); sy <= std::min(h - 2, cy + rad - 8); sy += 4) {
+                                    tot++;
+                                    Pixel sp = getPx(rgba, w, sx, sy);
+                                    if (isCapsuleDarkBg(sp)) darkHits++;
+                                    if (lumOf(sp) >= 135 && sp.b >= sp.r + 18) colBright++;
+                                }
+                                if (colBright >= 6) roadStripeCols++;
+                                bool tHit = false, bHit = false;
+                                for (int dr = -5; dr <= 5; ++dr) {
+                                    int ty = std::clamp(cy - rad + dr, 0, h - 1);
+                                    int by = std::clamp(cy + rad + dr, 0, h - 1);
+                                    if (!tHit && lumOf(getPx(rgba, w, sx, ty)) >= 80) tHit = true;
+                                    if (!bHit && lumOf(getPx(rgba, w, sx, by)) >= 68) bHit = true;
+                                }
+                                if (tHit) topRim++;
+                                if (bHit) botRim++;
+                            }
+                            if (tot == 0 || darkHits * 100 / tot < 62 || roadStripeCols >= 3) return false;
+                            int digX0 = (sideSign < 0) ? (cx - rad - 110) : (cx + rad + 6);
+                            int digX1 = (sideSign < 0) ? (cx - rad - 6)   : (cx + rad + 108);
+                            if (read7SegNumberInBox(rgba, w, h, digX0, std::max(0, cy - rad + 1), digX1, std::min(h - 1, cy + rad - 1)) >= 0) {
+                                return true;
+                            }
+                            return (cy - rad <= 5) ? (botRim >= 4) : (topRim >= 4 && botRim >= 4);
+                        };
+                        bool realLeftCap  = hasRealHorizontalCapsule(-1);
+                        bool realRightCap = hasRealHorizontalCapsule(+1);
+                        int centerGloss = 0;
+                        for (int dy = -10; dy <= 10; dy += 2) {
+                            for (int dx = -10; dx <= 10; dx += 2) {
+                                Pixel cp = getPx(rgba, w, cx + dx, std::clamp(cy + dy, 0, h - 1));
+                                // Glossy solid circular red/green bulbs (`s012525` `[23 🔴]` AND `s094106 f1237..1239` `[37..35 🟢]` where
+                                // bright mint-emerald specular core is `(34,222,156)`..`(41,232,165)` with `lum ~ 162..170, R ~ 33..41`):
+                                if ((lumOf(cp) >= 115 && std::min({cp.r, cp.g, cp.b}) >= 75) ||
+                                    (col == LightColor::Green && cp.g >= 198 && cp.b >= 132 && lumOf(cp) >= 145)) {
+                                    centerGloss++;
+                                }
+                            }
+                        }
+                        if ((realLeftCap || realRightCap) && centerGloss >= 12) {
+                            dir = ArrowDir::Circle;
+                            dirConf = 0.45f;
+                        } else if (cy >= 430) {
+                            // Verify cardinal top/bottom aren't open asphalt inside a Red `'X'` closed-lane mark (`f2827 @(1355,452)`)
+                            // or hollow white speed/camera icon (`f2508 @(1246,628)`):
+                            Pixel pMid = getPx(rgba, w, cx, cy);
+                            Pixel pRightRim = getPx(rgba, w, std::min(w - 2, maxX - 8), cy);
+                            bool validCrescentBulb = (classifyBulbOuterPixel(pRightRim) == col || matchesBulbTintedInterior(pRightRim, col)) &&
+                                                     !(lumOf(pMid) >= 200 && std::min({pMid.r, pMid.g, pMid.b}) >= 185);
+                            if (col == LightColor::Red && cy <= 560) {
+                                Pixel pN = getPx(rgba, w, cx, std::max(0, cy - 16));
+                                Pixel pS = getPx(rgba, w, cx, std::min(h - 1, cy + 16));
+                                if (!matchesStrongBulbColor(pN) && !matchesStrongBulbColor(pS)) validCrescentBulb = false;
+                            }
+                            int probeX = std::min(w - 4, maxX + 26);
+                            int capTop = -1, capBot = -1;
+                            bool hasTopRim = false, hasBotRim = false;
+                            for (int sy = cy; sy >= std::max(8, cy - 42); --sy) {
+                                Pixel sp = getPx(rgba, w, probeX, sy);
+                                if (isCapsuleDarkBg(sp)) capTop = sy;
+                                else if (lumOf(sp) >= 115) { hasTopRim = true; break; }
+                            }
+                            for (int sy = cy; sy <= std::min(h - 2, cy + 42); ++sy) {
+                                Pixel sp = getPx(rgba, w, probeX, sy);
+                                if (isCapsuleDarkBg(sp)) capBot = sy;
+                                else if (lumOf(sp) >= 115) { hasBotRim = true; break; }
+                            }
+                            if (validCrescentBulb && hasTopRim && hasBotRim &&
+                                capTop >= 0 && capBot >= 0 && capBot - capTop >= 38 && capBot - capTop <= 72) {
+                                carOccludedCrescent = true;
+                                dir = ArrowDir::Straight;
+                                dirConf = 0.30f;
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            bulbs.push_back({col, dir, cx, cy, rad, maxX, carOccludedCrescent, bubbleSeconds, dirConf});
+        }
+    }
+
+    if (bulbs.empty()) return;
+
+    std::sort(bulbs.begin(), bulbs.end(), [](const DetectedBulb& a, const DetectedBulb& b) {
+        return a.cx < b.cx;
+    });
+
+    std::vector<std::vector<DetectedBulb>> groups;
+    for (const auto& b : bulbs) {
+        bool placed = false;
+        for (auto& g : groups) {
+            const auto& last = g.back();
+            if (b.bubbleSeconds < 0 && last.bubbleSeconds < 0 &&
+                std::abs(b.cy - last.cy) <= 14 && (b.cx - last.cx) <= 115) {
+                g.push_back(b);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) groups.push_back({b});
+    }
+
+    // Multi-light arbitration:
+    // 1) Detect 3-dot intersection pole icons (`🚦` on the 3D road) and trace Amap's white callout leader line from each
+    //    floating bubble/capsule to its true road-surface intersection pole (`anchorY`), so a nearer intersection whose
+    //    floating callout happens to be drawn higher on screen (`frame_000406` `(14)` -> pole `y=103` vs distant `(50)` -> pole `y=88`)
+    //    is ALWAYS selected in true driving-route order!
+    // 2) Only give `isArrowCapsule` priority over a standalone bubble when the arrow capsule's intersection (`anchorY >= 105`)
+    //    is actually in the mid/foreground (or closer than the bubble), NEVER jumping early to a distant horizon intersection (`frame_000429` `[↑ 81]`)!
+    struct PoleIcon { int x, y; };
+    std::vector<PoleIcon> poles;
+    auto scanPolesInWindow = [&](int wx0, int wy0, int wx1, int wy1) {
+        wx0 = std::max(350, wx0);
+        wy0 = std::max(25, wy0);
+        wx1 = std::min(1780, wx1);
+        wy1 = std::min(540, wy1);
+        for (int py = wy0; py <= wy1; py += 2) {
+            for (int px = wx0; px <= wx1; px += 2) {
+                Pixel p = getPx(rgba, w, px, py);
+                if (p.r >= 160 && p.g >= 105 && p.b <= 100 && (int)p.r - p.b >= 80) {
+                    bool hasRedAbove = false, hasGrnBelow = false;
+                    for (int dy = -16; dy <= -4; ++dy) {
+                        Pixel pr = getPx(rgba, w, px, std::max(0, py + dy));
+                        if (pr.r >= 140 && pr.g <= 95 && pr.b <= 95 && (int)pr.r - std::max(pr.g, pr.b) >= 55) { hasRedAbove = true; break; }
+                    }
+                    if (!hasRedAbove) continue;
+                    for (int dy = 4; dy <= 16; ++dy) {
+                        Pixel pg = getPx(rgba, w, px, std::min(h - 1, py + dy));
+                        if (pg.g >= 120 && pg.r <= 95 && (int)pg.g - pg.r >= 40 && (int)pg.g - pg.b >= 18) { hasGrnBelow = true; break; }
+                    }
+                    if (hasRedAbove && hasGrnBelow) {
+                        bool dupP = false;
+                        for (const auto& ex : poles) if (std::abs(ex.x - px) <= 18 && std::abs(ex.y - py) <= 24) { dupP = true; break; }
+                        if (!dupP) poles.push_back({px, py});
+                    }
+                }
+            }
+        }
+    };
+    // Scan poles whenever `groups.size() >= 2`, OR when a single horizon bubble (`cy <= 125`) needs off-route pole verification,
+    // OR when a lower-screen horizontal capsule (`cy >= 300`, e.g. `s094036 f1141..1146` post-stopline left-turn `[79..74 🔴←]` at `cy = 332..527`)
+    // may be connected to a traffic-light pole BEHIND / ABOVE the capsule (`po.y < cy - 55`) after our car already crossed the stopline!
+    bool needSinglePoleScan = (groups.size() == 1 && mode == SceneMode::AmapNavigating &&
+                               (groups[0][0].bubbleSeconds >= 0 || groups[0][0].cy >= 300));
+    if (groups.size() >= 2 || needSinglePoleScan) {
+        int minGx = 9999, maxGx = 0, minGy = 9999, maxGy = 0;
+        for (const auto& g : groups) {
+            minGx = std::min(minGx, g.front().cx);
+            maxGx = std::max(maxGx, g.back().cx);
+            minGy = std::min(minGy, g.front().cy);
+            maxGy = std::max(maxGy, g.front().cy);
+        }
+        scanPolesInWindow(minGx - 320, std::max(25, minGy - 200), maxGx + 260, maxGy + 240);
+    }
+
+    // Filter out off-route next-intersection standalone bubbles BEFORE ranking!
+    // Look at `sheet_410_481.jpg`: in `406..455`, the left bubble `(50) .. (1)` is connected to the NEXT intersection (`pole @(1158, 89)`)
+    // AFTER turning right, which sits ~170..230px LEFT of the active green 3D navigation route ribbon (`routeUpperX ~ 1345`)!
+    // Whenever a standalone circle bubble (`!isArrowCapsule`) sits far off the active green route (`|poleX - routeUpperX| >= 115`)
+    // AND its pole is high on the horizon (`anchorY <= 112`), it belongs to a future post-turn intersection — NEVER display it prematurely!
+    struct RoadAnchor { int y; int x; bool matchedPole; };
+    auto resolveRoadAnchor = [&](int pillX0, int pillX1, int by, int rad) -> RoadAnchor {
+        RoadAnchor best{by, (pillX0 + pillX1) / 2, false};
+        int bestPct = -1;
+        int bx = (pillX0 + pillX1) / 2;
+        for (const auto& po : poles) {
+            // Allow poles ABOVE a bottom-screen callout (`by >= 300 && po.y >= by - 190`, e.g. `s094036 f1141..1146` where the
+            // floating callout `[79 🔴←]` sits BELOW its intersection pole as the car turns across the stopline!)
+            if (po.y < (by >= 300 ? (by - 190) : (by - 25))) continue;
+            int edgeY = (po.y < by) ? (by - rad) : (by + rad);
+            int edgeSkip = (po.y < by) ? -3 : 3;
+            struct StartPt { int x, y, skip; };
+            StartPt starts[3] = {{bx, by, rad + 4}, {po.x, edgeY, std::abs(edgeSkip)}, {bx, edgeY, std::abs(edgeSkip)}};
+            for (const auto& st : starts) {
+                if (st.x < pillX0 - 8 || st.x > pillX1 + 8) continue;
+                double dx = po.x - st.x, dy = po.y - st.y;
+                double dist = std::hypot(dx, dy);
+                if (dist < 10.0 || dist > 250.0) continue;
+                double t0 = std::min(0.40, st.skip / dist);
+                double t1 = std::max(t0 + 0.15, 1.0 - 15.0 / dist);
+                int hits = 0, tot = 0;
+                for (int s = 0; s <= 12; ++s) {
+                    double t = t0 + (t1 - t0) * (s / 12.0);
+                    int sx = (int)std::round(st.x + dx * t);
+                    int sy = (int)std::round(st.y + dy * t);
+                    bool ok = false;
+                    for (int oy = -2; oy <= 2 && !ok; ++oy) {
+                        for (int ox = -2; ox <= 2; ++ox) {
+                            Pixel q = getPx(rgba, w, std::clamp(sx + ox, 0, w - 1), std::clamp(sy + oy, 0, h - 1));
+                            if (lumOf(q) >= 160 && std::min({q.r, q.g, q.b}) >= 125) { ok = true; break; }
+                        }
+                    }
+                    tot++;
+                    if (ok) hits++;
+                }
+                int pct = (hits * 100) / tot;
+                if (pct >= 72 && pct > bestPct) {
+                    bestPct = pct;
+                    best = {po.y, po.x, true};
+                }
+            }
+        }
+        return best;
+    };
+
+    struct EvaluatedGroup {
+        int avgCy = 0;
+        int anchorY = 0;
+        int anchorX = 0;
+        bool matchedPole = false;
+        int pillX0 = 0, pillX1 = 0, rad = 30;
+        bool hasValidSeconds = false;
+        bool isArrowCapsule = false;
+        std::vector<TrafficLightPhase> phases;
+    };
+    std::vector<EvaluatedGroup> evalGroups;
+
+    for (const auto& grp : groups) {
+        EvaluatedGroup eg;
+        for (const auto& b : grp) eg.avgCy += b.cy;
+        eg.avgCy /= (int)grp.size();
+        eg.pillX0 = grp.front().cx - grp.front().rad;
+        eg.pillX1 = grp.back().cx + grp.back().rad;
+        eg.rad = grp.front().rad;
+
+        if (grp.size() >= 2) {
+            // Genuine dual-phase panels ONLY exist in Cruise mode AND have a readable 7-seg countdown below EVERY bulb (`allPhasesHaveSec`):
+            // NEVER emit a multi-bulb group in Navigating mode or when any bulb has `seconds < 0` (`s012525 f395, f402` `[↑ 5 | → -1]`)!
+            if (mode == SceneMode::AmapNavigating) {
+                continue;
+            }
+            eg.isArrowCapsule = true;
+            bool allPhasesHaveSec = true;
+            for (size_t bi = 0; bi < grp.size(); ++bi) {
+                const auto& b = grp[bi];
+                TrafficLightPhase ph;
+                ph.color = b.color;
+                ph.dir = b.dir;
+                ph.dirConfidence = b.dirConf;
+                ph.cx = b.cx;
+                ph.cy = b.cy;
+                ph.hasArrowCapsule = true;
+                int padL = (bi == 0) ? (b.rad + 14) : (b.rad + 8);
+                int padR = (bi + 1 == grp.size()) ? (b.rad + 12) : (b.rad + 8);
+                ph.seconds = read7SegNumberInBox(
+                    rgba, w, h,
+                    b.cx - padL,
+                    b.cy + b.rad + 4,
+                    b.cx + padR,
+                    b.cy + b.rad + 64
+                );
+                if (ph.seconds < 0) allPhasesHaveSec = false;
+                eg.phases.push_back(ph);
+            }
+            if (allPhasesHaveSec && !eg.phases.empty()) eg.hasValidSeconds = true;
+        } else {
+            const auto& b = grp[0];
+            TrafficLightPhase ph;
+            ph.color = b.color;
+            ph.dir = b.dir;
+            ph.dirConfidence = b.dirConf;
+            ph.cx = b.cx;
+            ph.cy = b.cy;
+            ph.hasArrowCapsule = true;
+
+            auto countCap = [&](int rx0, int ry0, int rx1, int ry1) {
+                int c = 0;
+                for (int y = std::max(0, ry0); y <= std::min(h - 1, ry1); y += 3) {
+                    for (int x = std::max(0, rx0); x <= std::min(w - 1, rx1); x += 3) {
+                        if (isCapsuleDarkBg(getPx(rgba, w, x, y))) c++;
+                    }
+                }
+                return c;
+            };
+            int rightStart = b.carOccluded ? (b.rightEdge + 6) : (b.cx + b.rad + 6);
+            int capProbeY0 = std::max(0, b.cy - b.rad + 6);
+            int capRight = countCap(rightStart - 2, capProbeY0, rightStart + 102, b.cy + b.rad - 6);
+            int capLeft  = (b.carOccluded || (mode == SceneMode::AmapNavigating && b.cx <= 1055 && b.cy <= 175))
+                           ? 0
+                           : countCap(b.cx - b.rad - 105, capProbeY0, b.cx - b.rad - 4, b.cy + b.rad - 6);
+
+            auto tryReadRight3Digit = [&](auto& readCapBoxFn) -> int {
+                for (int lShift : {4, 2, 0}) {
+                    for (int rWidth : {150, 144, 156}) {
+                        int s3 = readCapBoxFn(rightStart - lShift, rightStart + rWidth);
+                        if (s3 >= 100 && s3 <= 199) return s3;
+                    }
+                }
+                return -1;
+            };
+            auto tryReadLeft3Digit = [&](auto& readCapBoxFn) -> int {
+                int leftEdge = b.cx - b.rad;
+                for (int rPad : {2, 6, 1}) {
+                    for (int lWidth : {150, 146, 154}) {
+                        int s3 = readCapBoxFn(leftEdge - lWidth, leftEdge - rPad);
+                        if (s3 >= 100 && s3 <= 199) return s3;
+                    }
+                }
+                return -1;
+            };
+
+            int sec = b.bubbleSeconds;
+            if (sec >= 0) {
+                ph.hasArrowCapsule = false;
+                eg.isArrowCapsule = false;
+            } else {
+                eg.isArrowCapsule = true;
+                int boxY0 = std::max(0, b.cy - b.rad + 1);
+                int boxY1 = std::min(h - 1, b.cy + b.rad - 1);
+                auto readCapBox = [&](int x0, int x1) -> int {
+                    int v = read7SegNumberInBox(rgba, w, h, x0, boxY0, x1, boxY1);
+                    if (v < 10 && boxY1 - boxY0 >= 36 && boxY0 >= 6) {
+                        for (int shrink : {2, 4, 6}) {
+                            int v2 = read7SegNumberInBox(rgba, w, h, x0, boxY0 + shrink, x1, boxY1 - shrink);
+                            if (v2 >= 10 || (v < 0 && v2 >= 0)) { v = v2; break; }
+                        }
+                    }
+                    return v;
+                };
+                auto hasVerifiedCapsuleRim = [&](int rx0, int rx1) -> bool {
+                    // Only needed in the upper horizon/sky zone (`b.cy <= 220`, e.g. `s094106 f241` at `cy=73` where open night sky
+                    // right of `[←]` bulb had a diagonal bridge/leader line crossing `cy ± (rad + 8)` and reading `'2'`!).
+                    // Never apply `outCross` in the foreground (`b.cy > 220`), where white crosswalk zebra stripes legitimately sit above/below the capsule!
+                    if (b.cy > 220) return true;
+                    int contrastEdges = 0, outCross = 0;
+                    for (int sx = rx0 + 8; sx <= std::min(w - 2, rx1 - 8); sx += 4) {
+                        if (sx < 0) continue;
+                        int inMidLum = lumOf(getPx(rgba, w, sx, b.cy));
+                        int maxTopRimLum = 0, maxBotRimLum = 0;
+                        for (int dr = -4; dr <= 4; ++dr) {
+                            maxTopRimLum = std::max(maxTopRimLum, lumOf(getPx(rgba, w, sx, std::clamp(b.cy - b.rad + dr, 0, h - 1))));
+                            maxBotRimLum = std::max(maxBotRimLum, lumOf(getPx(rgba, w, sx, std::clamp(b.cy + b.rad + dr, 0, h - 1))));
+                        }
+                        if (maxTopRimLum >= inMidLum + 18 && maxBotRimLum >= inMidLum + 16 &&
+                            maxTopRimLum >= 65 && maxBotRimLum >= 58) {
+                            contrastEdges++;
+                        }
+                        bool outT = (b.cy - b.rad - 8 >= 0 && lumOf(getPx(rgba, w, sx, b.cy - b.rad - 8)) >= 115);
+                        bool outB = (b.cy + b.rad + 8 < h  && lumOf(getPx(rgba, w, sx, b.cy + b.rad + 8)) >= 115);
+                        if (outT || outB) outCross++;
+                    }
+                    if (outCross >= 2 && contrastEdges < 9) return false;
+                    return true;
+                };
+                if (capRight >= capLeft && !(capLeft >= 180 && capRight < capLeft * 2)) {
+                    // Standard `[bulb | digits]` right-side capsule:
+                    eg.pillX1 = rightStart + 106;
+                    sec = readCapBox(rightStart, rightStart + 106);
+                    if ((sec < 0 || (sec >= 10 && sec <= 19) || countCap(rightStart + 96, boxY0 + 6, rightStart + 142, boxY1 - 6) >= 8) &&
+                        countCap(rightStart + 88, boxY0 + 6, rightStart + 142, boxY1 - 6) >= 8) {
+                        int sec3 = tryReadRight3Digit(readCapBox);
+                        if (sec3 >= 100 && sec3 <= 199) { sec = sec3; eg.pillX1 = rightStart + 150; }
+                    }
+                    // Reject single-digit open night-sky / leader-line noise (`s094106 f241` where `[←]` bulb has NO capsule on right,
+                    // just dark night sky + diagonal white callout leader line reading `2s`!):
+                    if (sec >= 0 && sec < 10 && !hasVerifiedCapsuleRim(rightStart, rightStart + 76)) {
+                        sec = -1;
+                    }
+                    if (sec < 0 && capLeft > 18) {
+                        eg.pillX0 = b.cx - b.rad - 108;
+                        if (countCap(b.cx - b.rad - 142, boxY0 + 6, b.cx - b.rad - 102, boxY1 - 6) >= 8 ||
+                            countCap(b.cx - b.rad - 122, boxY0 + 6, b.cx - b.rad - 88, boxY1 - 6) >= 12) {
+                            int sec3 = tryReadLeft3Digit(readCapBox);
+                            if (sec3 >= 100 && sec3 <= 199) { sec = sec3; eg.pillX0 = b.cx - b.rad - 150; }
+                        }
+                        if (sec < 0) {
+                            sec = readCapBox(b.cx - b.rad - 108, b.cx - b.rad - 6);
+                            if ((sec < 0 || (sec >= 10 && sec <= 19)) &&
+                                countCap(b.cx - b.rad - 134, boxY0 + 8, b.cx - b.rad - 100, boxY1 - 8) >= 8) {
+                                int sec3w = tryReadLeft3Digit(readCapBox);
+                                if (sec3w >= 100 && sec3w <= 199) { sec = sec3w; eg.pillX0 = b.cx - b.rad - 152; }
+                            }
+                            if (sec >= 0 && sec < 10 && !hasVerifiedCapsuleRim(b.cx - b.rad - 78, b.cx - b.rad - 4)) {
+                                sec = -1;
+                            }
+                        }
+                    }
+                } else if (capRight >= capLeft) {
+                    // Both left AND right look dark (`s094036 f1031` `[🟢↑ 34]` over black night asphalt where `capLeft` is asphalt and `capRight` is the real capsule,
+                    // OR `[14 🔴↑]` over dark night road on the right): read BOTH sides and prefer a valid 2-digit countdown (`>= 10`) over single-digit road-stripe noise!
+                    int sR = readCapBox(rightStart, rightStart + 106);
+                    if ((sR < 0 || (sR >= 10 && sR <= 19) || countCap(rightStart + 96, boxY0 + 6, rightStart + 142, boxY1 - 6) >= 8) &&
+                        countCap(rightStart + 88, boxY0 + 6, rightStart + 142, boxY1 - 6) >= 8) {
+                        int sR3 = tryReadRight3Digit(readCapBox);
+                        if (sR3 >= 100 && sR3 <= 199) sR = sR3;
+                    }
+                    int sL = readCapBox(b.cx - b.rad - 108, b.cx - b.rad - 6);
+                    if ((sL < 0 || (sL >= 10 && sL <= 19) || countCap(b.cx - b.rad - 142, boxY0 + 6, b.cx - b.rad - 96, boxY1 - 6) >= 8) &&
+                        countCap(b.cx - b.rad - 142, boxY0 + 8, b.cx - b.rad - 96, boxY1 - 8) >= 8) {
+                        int sL3 = tryReadLeft3Digit(readCapBox);
+                        if (sL3 >= 100 && sL3 <= 199) sL = sL3;
+                    }
+                    if (sR >= 0 && sR < 10 && !hasVerifiedCapsuleRim(rightStart, rightStart + 76)) sR = -1;
+                    if (sL >= 0 && sL < 10 && !hasVerifiedCapsuleRim(b.cx - b.rad - 78, b.cx - b.rad - 4)) sL = -1;
+                    if (sR >= 10 && sR >= sL) {
+                        sec = sR;
+                        eg.pillX1 = (sR >= 100) ? (rightStart + 148) : (rightStart + 106);
+                    } else if (sL >= 10 || (sL >= 0 && sR < 0)) {
+                        sec = sL;
+                        eg.pillX0 = (sL >= 100) ? (b.cx - b.rad - 152) : (b.cx - b.rad - 108);
+                    } else if (sR >= 0) {
+                        sec = sR;
+                        eg.pillX1 = rightStart + 106;
+                    }
+                } else {
+                    eg.pillX0 = b.cx - b.rad - 108;
+                    if (countCap(b.cx - b.rad - 142, boxY0 + 6, b.cx - b.rad - 102, boxY1 - 6) >= 8 ||
+                        countCap(b.cx - b.rad - 122, boxY0 + 6, b.cx - b.rad - 88, boxY1 - 6) >= 12) {
+                        int sec3 = tryReadLeft3Digit(readCapBox);
+                        if (sec3 >= 100 && sec3 <= 199) { sec = sec3; eg.pillX0 = b.cx - b.rad - 150; }
+                    }
+                    if (sec < 0) {
+                        sec = readCapBox(b.cx - b.rad - 108, b.cx - b.rad - 6);
+                    }
+                    if ((sec < 0 || (sec >= 10 && sec <= 19)) &&
+                        countCap(b.cx - b.rad - 134, boxY0 + 8, b.cx - b.rad - 100, boxY1 - 8) >= 8) {
+                        int sec3w = tryReadLeft3Digit(readCapBox);
+                        if (sec3w >= 100 && sec3w <= 199) { sec = sec3w; eg.pillX0 = b.cx - b.rad - 154; }
+                    }
+                    if (sec >= 0 && sec < 10 && !hasVerifiedCapsuleRim(b.cx - b.rad - 78, b.cx - b.rad - 4)) {
+                        sec = -1;
+                    }
+                    if (capRight >= 180 && sec < 10) {
+                        int sR = readCapBox(rightStart, rightStart + 106);
+                        if (sR >= 0 && countCap(rightStart + 100, boxY0 + 6, rightStart + 138, boxY1 - 6) >= 12) {
+                            int sR3 = readCapBox(rightStart - 4, rightStart + 148);
+                            if (sR3 < 100 || sR3 > 199) sR3 = readCapBox(rightStart, rightStart + 144);
+                            if (sR3 >= 100 && sR3 <= 199) sR = sR3;
+                        }
+                        if (sR >= 0 && sR < 10 && !hasVerifiedCapsuleRim(rightStart, rightStart + 76)) sR = -1;
+                        if (sR >= 10 || (sec < 0 && sR >= 1)) {
+                            sec = sR;
+                            eg.pillX0 = b.cx - b.rad;
+                            eg.pillX1 = (sR >= 100) ? (rightStart + 148) : (rightStart + 106);
+                        }
+                    } else if (sec < 0 && capRight > 18) {
+                        int sR = readCapBox(rightStart, rightStart + 106);
+                        if (sR >= 0 && countCap(rightStart + 100, boxY0 + 6, rightStart + 138, boxY1 - 6) >= 12) {
+                            int sR3 = readCapBox(rightStart - 4, rightStart + 148);
+                            if (sR3 < 100 || sR3 > 199) sR3 = readCapBox(rightStart, rightStart + 144);
+                            if (sR3 >= 100 && sR3 <= 199) sR = sR3;
+                        }
+                        if (sR >= 0 && sR < 10 && !hasVerifiedCapsuleRim(rightStart, rightStart + 76)) sR = -1;
+                        sec = sR;
+                        eg.pillX1 = (sR >= 100) ? (rightStart + 148) : (rightStart + 106);
+                    }
+                    if (b.dir == ArrowDir::Circle && sec == 0) sec = -1;
+                }
+            }
+            // Do NOT fall back to `b.cy + b.rad + 4` for a single standalone bulb (`grp.size() == 1`):
+            // single-phase capsules ALWAYS place digits horizontally (`capRight` or `capLeft`); probing below a standalone
+            // circular bubble (`frame_000433` `🟢 60`) only hits 3D road lane markings!
+            ph.seconds = sec;
+            if (sec >= 0) eg.hasValidSeconds = true;
+            eg.phases.push_back(ph);
+        }
+        if (eg.hasValidSeconds) {
+            // Scan poles even when `groups.size() == 1` if `eg` is a standalone bubble (`!eg.isArrowCapsule`),
+            // so off-route post-turn bubbles (`439..448` `(17..8)` when `[71..62 🔴↑]` is top-clipped!) are also checked against the green route!
+            if (poles.empty() && !eg.isArrowCapsule && mode == SceneMode::AmapNavigating) {
+                scanPolesInWindow(eg.pillX0 - 260, 25, eg.pillX1 + 420, std::min(280, eg.avgCy + 220));
+            }
+            RoadAnchor ra = (!poles.empty()) ? resolveRoadAnchor(eg.pillX0, eg.pillX1, eg.avgCy, eg.rad)
+                                             : RoadAnchor{eg.avgCy, (eg.pillX0 + eg.pillX1) / 2, false};
+            eg.anchorY = ra.y;
+            eg.anchorX = ra.x;
+            eg.matchedPole = ra.matchedPole;
+        } else {
+            eg.anchorY = eg.avgCy;
+            eg.anchorX = (eg.pillX0 + eg.pillX1) / 2;
+        }
+        evalGroups.push_back(std::move(eg));
+    }
+
+    // Measure the active 3D green navigation route X AT THE TOP HORIZON (`y = 40..125`) in Navigating mode
+    // so curved highways (`s011314 f430..439` where `y=180` is at `x=950` while `y=65` curves right to `x=1205`)
+    // compare horizon bubbles against the route's actual horizon position rather than mid-screen!
+    // CRITICAL: Exclude Amap's green cruise-speed ball (`x = 830..985, y = 40..158` in `s094106 f390..409` `[46 km/h]`)
+    // so the green speed circle NEVER corrupts `routeHorizonX` to `~890`!
+    int routeHorizonX = -1;
+    if (mode == SceneMode::AmapNavigating) {
+        long sumRx = 0; int cntRx = 0;
+        for (int ry = 50; ry <= 102; ry += 4) {
+            for (int rx = 988; rx <= 1760; rx += 6) {
+                Pixel rp = getPx(rgba, w, rx, ry);
+                if (rp.g >= 170 && rp.r <= 75 && (int)rp.g - rp.r >= 105 && (int)rp.g - rp.b >= 12) {
+                    sumRx += rx; cntRx++;
+                }
+            }
+        }
+        if (cntRx < 5) {
+            for (int ry = 106; ry <= 190; ry += 6) {
+                for (int rx = 820; rx <= 1760; rx += 6) {
+                    if (rx <= 988 && ry <= 165) continue;
+                    Pixel rp = getPx(rgba, w, rx, ry);
+                    if (rp.g >= 170 && rp.r <= 75 && (int)rp.g - rp.r >= 105 && (int)rp.g - rp.b >= 12) {
+                        sumRx += rx; cntRx++;
+                    }
+                }
+            }
+        }
+        if (cntRx >= 5) routeHorizonX = (int)(sumRx / cntRx);
+    }
+
+    size_t bestIdx = 0;
+    int bestRank = -999999;
+    for (size_t i = 0; i < evalGroups.size(); ++i) {
+        auto& eg = evalGroups[i];
+        // Suppress Amap's secondary `"下轮 🔴↑ 33"` / `"下轮 🔴← 146"` next-cycle preview sub-row (`s094036 f811..813`, `s094106 f367`):
+        //   1) When an active primary green/yellow capsule (`egTop`, even if its digits just rolled off at `cy >= 450`!) sits `16..98px` ABOVE it (`|dx| <= 115`), OR
+        //   2) Near the car marker (`avgCy >= 470` in Navigating mode), when a green traffic-light bulb rim sits directly `24..85px` ABOVE this red bulb (`s094106 f367`
+        //      where the 3D car icon occluded the green `[22 ←]` bulb's left half at `y=470..488` while `"下轮 ← 146"` + `"北"` sat at `y=522`!).
+        if (eg.hasValidSeconds && eg.phases.size() == 1 && eg.phases[0].color == LightColor::Red) {
+            int myX = (eg.pillX0 + eg.pillX1) / 2;
+            for (size_t j = 0; j < evalGroups.size(); ++j) {
+                if (j == i || !evalGroups[j].isArrowCapsule) continue;
+                if (!evalGroups[j].hasValidSeconds && evalGroups[j].avgCy < 440) continue;
+                LightColor topCol = evalGroups[j].phases.empty() ? LightColor::None : evalGroups[j].phases[0].color;
+                if (topCol == LightColor::Green || topCol == LightColor::Yellow) {
+                    int topX = (evalGroups[j].pillX0 + evalGroups[j].pillX1) / 2;
+                    int dySub = eg.avgCy - evalGroups[j].avgCy;
+                    if (dySub >= 16 && dySub <= 98 && std::abs(myX - topX) <= 115) {
+                        eg.hasValidSeconds = false;
+                        break;
+                    }
+                }
+            }
+            if (eg.hasValidSeconds && mode == SceneMode::AmapNavigating && eg.avgCy >= 470) {
+                int grnBulbAbove = 0;
+                int bx0 = std::max(200, eg.phases[0].cx - 35);
+                int bx1 = std::min(w - 20, eg.phases[0].cx + 95);
+                for (int sy = std::max(380, eg.avgCy - 85); sy <= eg.avgCy - 20; sy += 3) {
+                    for (int sx = bx0; sx <= bx1; sx += 3) {
+                        Pixel gp = getPx(rgba, w, sx, sy);
+                        // Note: 3D green bulb rim in `s094106 f367` is bright emerald-cyan (`G >= 155, R <= 55, G - B >= 12`),
+                        // while there is ZERO green route ribbon below the car (`y >= 470`) during a turn!
+                        if (gp.g >= 150 && gp.r <= 55 && (int)gp.g - (int)gp.r >= 105 && (int)gp.g - (int)gp.b >= 12) {
+                            grnBulbAbove++;
+                        }
+                    }
+                }
+                if (grnBulbAbove >= 10) {
+                    eg.hasValidSeconds = false;
+                }
+            }
+        }
+        // Also suppress post-stopline side-road capsules in the bottom-right corner (`s094036 f1141..1146` where the car is actively
+        // turning LEFT onto a side street, the green route ribbon sits to the LEFT of `cx >= 1615`, and `[🔴← 79..74]` at `cy >= 330` is
+        // the side-road's red light behind/beside our car after crossing the stopline!):
+        if (eg.hasValidSeconds && mode == SceneMode::AmapNavigating && eg.isArrowCapsule &&
+            eg.avgCy >= 325 && eg.phases.size() == 1 && eg.phases[0].cx >= 1605) {
+            int grnLeft = 0, grnHere = 0;
+            for (int ry = 140; ry <= std::min(h - 20, eg.avgCy + 40); ry += 6) {
+                for (int rx = 1150; rx <= eg.phases[0].cx - 85; rx += 8) {
+                    Pixel rp = getPx(rgba, w, rx, ry);
+                    if (rp.g >= 155 && rp.r <= 75 && (int)rp.g - rp.r >= 95 && (int)rp.g - rp.b >= 12) grnLeft++;
+                }
+                if (ry >= eg.avgCy - 90) {
+                    for (int rx = eg.phases[0].cx - 50; rx <= std::min(w - 20, eg.phases[0].cx + 80); rx += 8) {
+                        Pixel rp = getPx(rgba, w, rx, ry);
+                        if (rp.g >= 155 && rp.r <= 75 && (int)rp.g - rp.r >= 95 && (int)rp.g - rp.b >= 12) grnHere++;
+                    }
+                }
+            }
+            if (grnLeft >= 14 && grnHere <= 2) {
+                eg.hasValidSeconds = false;
+            }
+        }
+        // side-road red bulb `@(1042, 93)` 330px off `routeHorizonX=1375` picked up single-digit background clutter `2s..5s`):
+        if (eg.hasValidSeconds && eg.isArrowCapsule && eg.phases.size() == 1 &&
+            eg.avgCy <= 125 && eg.phases[0].seconds >= 0 && eg.phases[0].seconds < 10 &&
+            routeHorizonX > 0 && std::abs(((eg.pillX0 + eg.pillX1) / 2) - routeHorizonX) >= 240) {
+            eg.hasValidSeconds = false;
+        }
+        // Reject off-route post-turn standalone bubbles (`!eg.isArrowCapsule && eg.anchorY <= 125`):
+        // - Case 1 (`s094036 f406..448`): `eg.matchedPole` is FAR off the active green route (`|eg.anchorX - routeHorizonX| >= 115`),
+        //   while another pole sits closer ON the active green route (`|po.x - routeHorizonX| <= 90`)!
+        // - Case 2 (`s094036 f421..425`): standalone bubble sits far off-route (`|eg.anchorX - routeHorizonX| >= 220`) even without a pole match!
+        // Note: on multi-lane boulevards with left/right service roads (`s082838 f573..594`), the 3 poles of the SAME intersection sit at
+        // `dx ~ -180, 0, +160` (`dy <= 14px` apart) while the bubble itself (`eg.pillX0..pillX1`) sits right over the center green route (`|bubbleMidX - routeHorizonX| <= 115`)!
+        // Never suppress a bubble whose own screen X is aligned with the green route unless a genuinely nearer intersection (`po.y >= eg.anchorY + 22`) exists!
+        if (eg.hasValidSeconds && !eg.isArrowCapsule && eg.anchorY <= 125) {
+            int bubbleMidX = (eg.pillX0 + eg.pillX1) / 2;
+            // Only suppress a bubble when BOTH its pole (`anchorX`) AND its own screen position (`bubbleMidX`) sit off-route (`>= 180px`),
+            // OR when a genuinely nearer on-route pole (`po.y >= eg.anchorY + 10`) exists!
+            // When `eg` is a 3-digit standalone circular bubble (`seconds >= 100`, e.g. `s104112 f760..770` `(112..102)` on a side road while
+            // the main highway overpass has NO traffic light pole and the green route sits at `x ~ 1380` vs pole `x = 1238`!),
+            // check the active green route across mid-screen (`y = 180..320`) as well when `routeHorizonX <= 0`!
+            int effRouteX = routeHorizonX;
+            if (effRouteX <= 0 && mode == SceneMode::AmapNavigating) {
+                long sMid = 0; int cMid = 0;
+                for (int ry = 180; ry <= 320; ry += 8) {
+                    for (int rx = 988; rx <= 1760; rx += 8) {
+                        Pixel rp = getPx(rgba, w, rx, ry);
+                        if (rp.g >= 170 && rp.r <= 75 && (int)rp.g - rp.r >= 105 && (int)rp.g - rp.b >= 12) { sMid += rx; cMid++; }
+                    }
+                }
+                if (cMid >= 8) effRouteX = (int)(sMid / cMid);
+            }
+            if (effRouteX > 0 && std::abs(eg.anchorX - effRouteX) >= 240 &&
+                std::abs(bubbleMidX - effRouteX) >= 240) {
+                eg.hasValidSeconds = false;
+            } else if (eg.phases.size() == 1 && eg.phases[0].seconds >= 100 && effRouteX > 0 &&
+                       std::abs(eg.anchorX - effRouteX) >= 135 && std::abs(bubbleMidX - effRouteX) >= 75) {
+                eg.hasValidSeconds = false;
+            } else if (eg.matchedPole && (effRouteX <= 0 || std::abs(eg.anchorX - effRouteX) >= 115)) {
+                int minDyNearer = (routeHorizonX > 0 && std::abs(bubbleMidX - routeHorizonX) <= 115) ? 24 : 10;
+                bool nearerOnRoutePole = false;
+                for (const auto& po : poles) {
+                    if (po.y >= eg.anchorY + minDyNearer && std::abs(po.x - eg.anchorX) >= 45 &&
+                        (routeHorizonX <= 0 || std::abs(po.x - routeHorizonX) <= 90)) {
+                        nearerOnRoutePole = true;
+                        break;
+                    }
+                }
+                if (nearerOnRoutePole) {
+                    eg.hasValidSeconds = false;
+                }
+            }
+        }
+
+        int capsuleBonus = (eg.hasValidSeconds && eg.isArrowCapsule) ? 800 : 0;
+        int routeAlignBonus = (!eg.isArrowCapsule && routeHorizonX > 0)
+                              ? -std::min(120, std::abs(eg.anchorX - routeHorizonX) / 5)
+                              : 0;
+        int rank = (eg.hasValidSeconds ? 10000 : 0)
+                 + capsuleBonus
+                 + eg.anchorY * 3
+                 + routeAlignBonus;
+        if (rank > bestRank) {
+            bestRank = rank;
+            bestIdx = i;
+        }
+    }
+
+    // Emit ALL valid candidate intersection groups sorted nearest-first (`rank` descending) so `HudTemporalTracker`
+    // maintains simultaneous Near & Far intersection tracks with zero near/far ping-pong!
+    struct RankedIdx { size_t idx; int rank; };
+    std::vector<RankedIdx> ranked;
+    for (size_t i = 0; i < evalGroups.size(); ++i) {
+        const auto& eg = evalGroups[i];
+        if (!eg.hasValidSeconds || eg.phases.empty()) continue;
+        int capsuleBonus = eg.isArrowCapsule ? 800 : 0;
+        int routeAlignBonus = (!eg.isArrowCapsule && routeHorizonX > 0)
+                              ? -std::min(120, std::abs(eg.anchorX - routeHorizonX) / 5)
+                              : 0;
+        int r = 10000 + capsuleBonus + eg.anchorY * 3 + routeAlignBonus;
+        ranked.push_back({i, r});
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const RankedIdx& a, const RankedIdx& b) {
+        return a.rank > b.rank;
+    });
+    for (const auto& ri : ranked) {
+        const auto& eg = evalGroups[ri.idx];
+        IntersectionLightGroup outG;
+        outG.anchorX = eg.anchorX;
+        outG.anchorY = eg.anchorY;
+        outG.avgCy = eg.avgCy;
+        outG.pillMidX = (eg.pillX0 + eg.pillX1) / 2;
+        outG.routeDistX = (routeHorizonX > 0) ? std::abs(eg.anchorX - routeHorizonX) : 0;
+        outG.matchedPole = eg.matchedPole;
+        outG.isArrowCapsule = eg.isArrowCapsule;
+        outG.phases = eg.phases;
+        outGroups.push_back(std::move(outG));
+    }
+    if (!outGroups.empty()) {
+        outLights = outGroups.front().phases;
+    }
+}
+
+// Bold sans-serif digit classifier using 7x5 normalized template matching
+// (`invertWhiteOnDark = false`: black ink on white pill; `invertWhiteOnDark = true`: white ink on red/blue pill!)
+int decodeBoldSansDigit(const uint8_t* rgba, int w, int x0, int y0, int x1, int y1, bool invertWhiteOnDark = false) {
+    int dw = x1 - x0 + 1;
+    int dh = y1 - y0 + 1;
+    if (dh < 15 || dh > 46 || dw < 3 || dw > 34) return -1;
+
+    auto isInk = [&](int x, int y) -> bool {
+        Pixel p = getPx(rgba, w, x, y);
+        if (invertWhiteOnDark) return lumOf(p) >= 182 && std::min({p.r, p.g, p.b}) >= 140;
+        return lumOf(p) < 135;
+    };
+
+    float aspect = (float)dw / dh;
+    if (aspect <= 0.49f) {
+        int rightStem = 0, stemTot = 0;
+        for (int y = y0 + 2; y <= y1 - 2; ++y) {
+            for (int x = x0 + dw / 2; x <= x1; ++x) {
+                stemTot++;
+                if (isInk(x, y)) rightStem++;
+            }
+        }
+        return (stemTot > 0 && rightStem * 100 / stemTot >= 52) ? 1 : -1;
+    }
+    if (aspect > 0.92f) return -1;
+
+    float g[7][5] = {};
+    for (int gy = 0; gy < 7; ++gy) {
+        int sy0 = y0 + (gy * dh) / 7;
+        int sy1 = y0 + ((gy + 1) * dh - 1) / 7;
+        for (int gx = 0; gx < 5; ++gx) {
+            int sx0 = x0 + (gx * dw) / 5;
+            int sx1 = x0 + ((gx + 1) * dw - 1) / 5;
+            int hits = 0, cnt = 0;
+            for (int y = sy0; y <= sy1; ++y) {
+                for (int x = sx0; x <= sx1; ++x) {
+                    cnt++;
+                    if (isInk(x, y)) hits++;
+                }
+            }
+            g[gy][gx] = cnt > 0 ? (float)hits / cnt : 0.0f;
+        }
+    }
+
+    // Handle wide-serif `'1'` (`aspect = 0.50..0.58`) without ever misclassifying `'4'` (`aspect ~ 0.65`, which has full crossbar `g[5][0..1] >= 0.45`):
+    if (aspect <= 0.57f && g[3][0] < 0.20f && g[4][0] < 0.25f && g[5][0] < 0.25f) {
+        int rightStem = 0, stemTot = 0;
+        for (int y = y0 + 2; y <= y1 - 2; ++y) {
+            for (int x = x0 + dw / 2; x <= x1; ++x) {
+                stemTot++;
+                if (isInk(x, y)) rightStem++;
+            }
+        }
+        if (stemTot > 0 && rightStem * 100 / stemTot >= 52) return 1;
+    }
+
+    // 7x5 reference bitmaps of Amap's bold DIN/PingFang sans-serif digits (0, 2, 3, 4, 5, 6, 7, 8, 9)
+    static constexpr uint8_t kTemplates[10][7][5] = {
+        // 0
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,0,0,0,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        // 1 (handled above)
+        {{0,0,1,1,0},{0,1,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0}},
+        // 2
+        {{0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0},{1,1,0,0,0},{1,1,1,1,1}},
+        // 3 (note top flat bar + diagonal/middle pinch in Amap font!)
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        // 4
+        {{0,0,0,1,1},{0,0,1,1,1},{0,1,0,1,1},{1,0,0,1,1},{1,1,1,1,1},{0,0,0,1,1},{0,0,0,1,1}},
+        // 5
+        {{1,1,1,1,1},{1,1,0,0,0},{1,1,1,1,0},{0,0,0,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        // 6
+        {{0,1,1,1,0},{1,1,0,0,0},{1,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        // 7
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,1,0,0},{0,1,1,0,0},{0,1,1,0,0},{0,1,0,0,0}},
+        // 8
+        {{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0}},
+        // 9
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,1,1},{0,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0}},
+    };
+
+    // Also add classic rounded-top '3' variant so both flat-top '3' (`385米`) and round-top '3' match!
+    static constexpr uint8_t kAlt3[7][5] = {
+        {0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}
+    };
+
+    int bestDig = -1;
+    float bestErr = 999.0f;
+    for (int d = 0; d <= 9; ++d) {
+        if (d == 1) continue;
+        float err = 0.0f;
+        for (int gy = 0; gy < 7; ++gy) {
+            for (int gx = 0; gx < 5; ++gx) {
+                float diff = g[gy][gx] - (float)kTemplates[d][gy][gx];
+                err += diff * diff;
+            }
+        }
+        if (d == 3) {
+            float errAlt = 0.0f;
+            for (int gy = 0; gy < 7; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    float diff = g[gy][gx] - (float)kAlt3[gy][gx];
+                    errAlt += diff * diff;
+                }
+            }
+            err = std::min(err, errAlt);
+        }
+        if (err < bestErr) {
+            bestErr = err;
+            bestDig = d;
+        }
+    }
+
+    if (bestDig == 5 || bestDig == 6) {
+        float lowerLeftInk = std::max(g[4][0], g[4][1] * 0.85f);
+        if (lowerLeftInk >= 0.42f) {
+            bestDig = (g[2][4] >= 0.40f && g[1][4] >= 0.40f) ? 8 : 6;
+        } else {
+            bestDig = 5;
+        }
+    }
+    if (bestDig == 8 && g[2][4] < 0.24f && g[4][0] >= 0.50f) {
+        bestDig = 6;
+    }
+
+    // Disambiguate '0' vs '8' strictly by center cell `g[3][2]`!
+    if (bestDig == 0 || bestDig == 8) {
+        bestDig = (g[3][2] >= 0.35f) ? 8 : 0;
+    }
+
+    return (bestErr <= 10.8f) ? bestDig : -1;
+}
+
+int decodeBoldBlackDigit(const uint8_t* rgba, int w, int x0, int y0, int x1, int y1) {
+    return decodeBoldSansDigit(rgba, w, x0, y0, x1, y1, false);
+}
+
+int readSpeedLimitInsideRing(const uint8_t* rgba, int w, int cx, int cy, int outerR) {
+    int innerR = outerR - 6;
+    if (innerR < 14) return -1;
+
+    int interiorRed = 0, interiorWhite = 0, interiorDark = 0, interiorTot = 0;
+    for (int y = cy - innerR + 3; y <= cy + innerR - 3; ++y) {
+        for (int x = cx - innerR + 2; x <= cx + innerR - 2; ++x) {
+            int dx = x - cx, dy = y - cy;
+            if (dx * dx + dy * dy > (innerR - 1) * (innerR - 1)) continue;
+            interiorTot++;
+            Pixel p = getPx(rgba, w, x, y);
+            if (p.r >= 175 && p.g <= 95 && p.b <= 95) interiorRed++;
+            int lum = lumOf(p);
+            if (lum >= 190) interiorWhite++;
+            else if (lum < 135) interiorDark++;
+        }
+    }
+    if (interiorRed >= 4) return -1;
+    if (interiorWhite < interiorTot * 0.40f || interiorDark < interiorTot * 0.12f) return -1;
+
+    int sy0 = cy - 14, sy1 = cy + 14;
+    int sx0 = cx - innerR + 1, sx1 = cx + innerR - 1;
+    int bw = sx1 - sx0 + 1;
+    std::vector<int> colDark(bw, 0);
+    for (int x = sx0; x <= sx1; ++x) {
+        int c = 0;
+        for (int y = sy0; y <= sy1; ++y) {
+            int dx = x - cx, dy = y - cy;
+            if (dx * dx + dy * dy > innerR * innerR) continue;
+            if (lumOf(getPx(rgba, w, x, y)) < 135) c++;
+        }
+        colDark[x - sx0] = c;
+    }
+
+    struct CharBox { int x0, x1, y0, y1; };
+    std::vector<CharBox> chars;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && colDark[i] >= 2);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int cx0 = sx0 + st, cx1 = sx0 + i - 1;
+            int cyMin = sy1, cyMax = sy0;
+            for (int y = sy0; y <= sy1; ++y) {
+                for (int x = cx0; x <= cx1; ++x) {
+                    int dx = x - cx, dy = y - cy;
+                    if (dx * dx + dy * dy <= innerR * innerR &&
+                        lumOf(getPx(rgba, w, x, y)) < 135) {
+                        if (y < cyMin) cyMin = y;
+                        if (y > cyMax) cyMax = y;
+                    }
+                }
+            }
+            if (cyMax - cyMin + 1 >= 15 && cyMax - cyMin + 1 <= 30) {
+                int cw = cx1 - cx0 + 1;
+                int ch = cyMax - cyMin + 1;
+                // On 3-digit `(100)` / `(120)` speed-limit rings (`s104112 f4584`, `w=32, h=24`), the two rightmost digits (`00` or `20`)
+                // have anti-aliased inner edges (`lum ~ 125 < 135`) that touch by 1px at the pinch column!
+                // Split cleanly at the minimum-ink column near the midpoint whenever `cw >= ch * 1.18f`!
+                if (cw >= 24 && cw >= (int)(ch * 1.18f)) {
+                    int midI = st + cw / 2;
+                    int bestSplitI = midI, bestSplitCnt = 999;
+                    for (int si = std::max(st + 8, midI - 4); si <= std::min(i - 9, midI + 4); ++si) {
+                        if (colDark[si] < bestSplitCnt) { bestSplitCnt = colDark[si]; bestSplitI = si; }
+                    }
+                    int splitX = sx0 + bestSplitI;
+                    chars.push_back({cx0, splitX - 1, cyMin, cyMax});
+                    chars.push_back({splitX + 1, cx1, cyMin, cyMax});
+                } else {
+                    chars.push_back({cx0, cx1, cyMin, cyMax});
+                }
+            }
+            st = -1;
+        }
+    }
+
+    if (chars.size() != 2 && chars.size() != 3) return -1;
+    if (std::abs(chars.front().y0 - chars.back().y0) > 3 ||
+        std::abs(chars.front().y1 - chars.back().y1) > 3) return -1;
+
+    int val = 0;
+    for (const auto& cb : chars) {
+        int d = decodeBoldBlackDigit(rgba, w, cb.x0, cb.y0, cb.x1, cb.y1);
+        if (d < 0) return -1;
+        val = val * 10 + d;
+    }
+
+    switch (val) {
+        case 20: case 30: case 35: case 40: case 45:
+        case 50: case 60: case 70: case 80: case 90:
+        case 100: case 110: case 120:
+            return val;
+        default:
+            return -1;
+    }
+}
+
+int readPillDistanceMeters(const uint8_t* rgba, int w, int pillX0, int pillX1, int cy) {
+    int sy0 = cy - 16, sy1 = cy + 16;
+    if (pillX1 - pillX0 < 24) return -1;
+
+    int bw = pillX1 - pillX0 + 1;
+    std::vector<int> colDark(bw, 0);
+    for (int x = pillX0; x <= pillX1; ++x) {
+        // Inside the white pill (including pink-tinted overspeed screen-edge flash in `s104112 f6055` where white pill is `(251,194,187)`, `lum=206`),
+        // `cy - 17` or `cy + 17` has bright pill background (`lum >= 196`)!
+        bool hasWhiteBg = (lumOf(getPx(rgba, w, x, cy - 17)) >= 196) ||
+                          (lumOf(getPx(rgba, w, x, cy + 17)) >= 196);
+        if (!hasWhiteBg) continue;
+        int c = 0;
+        for (int y = sy0; y <= sy1; ++y) {
+            Pixel p = getPx(rgba, w, x, y);
+            if (lumOf(p) < 130 && p.r < 140) c++;
+        }
+        colDark[x - pillX0] = c;
+    }
+
+    struct Span { int x0, x1, y0, y1; };
+    std::vector<Span> spans;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && colDark[i] >= 2);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int cx0 = pillX0 + st, cx1 = pillX0 + i - 1;
+            int cyMin = sy1, cyMax = sy0;
+            for (int y = sy0; y <= sy1; ++y) {
+                for (int x = cx0; x <= cx1; ++x) {
+                    if (lumOf(getPx(rgba, w, x, y)) < 130) {
+                        if (y < cyMin) cyMin = y;
+                        if (y > cyMax) cyMax = y;
+                    }
+                }
+            }
+            if (cyMax - cyMin + 1 >= 17 && cyMax - cyMin + 1 <= 30) {
+                spans.push_back({cx0, cx1, cyMin, cyMax});
+            }
+            st = -1;
+        }
+    }
+
+    int dist = 0;
+    int digitsRead = 0;
+    for (const auto& sp : spans) {
+        int sw = sp.x1 - sp.x0 + 1;
+        int sh = sp.y1 - sp.y0 + 1;
+        // Chinese char "米" is shorter (`sh <= 22`) and nearly square (`sw >= sh * 0.90`), whereas digits are taller (`sh >= 24`, `sw <= sh * 0.78`)
+        if (sw >= sh * 0.85f) break;
+        int d = decodeBoldBlackDigit(rgba, w, sp.x0, sp.y0, sp.x1, sp.y1);
+        if (d < 0) break;
+        dist = dist * 10 + d;
+        digitsRead++;
+        if (digitsRead >= 4) break;
+    }
+    return (digitsRead >= 1 && dist >= 5 && dist <= 2999) ? dist : -1;
+}
+
+// Read 2-line white-on-red camera distance (`多人被拍 / 240米`, `755米`, `625米` in `s104112 f3441, f3531, f4584, f1811`):
+int readRedPillDistanceMeters(const uint8_t* rgba, int w, int h, int pillX0, int pillX1, int cy) {
+    pillX0 = std::max(120, pillX0);
+    pillX1 = std::min(w - 10, pillX1);
+    int sy0 = std::max(0, cy + 4);
+    int sy1 = std::min(h - 2, cy + 31);
+    if (pillX1 - pillX0 < 28 || sy1 - sy0 < 16) return -1;
+
+    auto isWhiteOnRed = [&](int x, int y) -> bool {
+        Pixel p = getPx(rgba, w, x, y);
+        return lumOf(p) >= 185 && std::min({p.r, p.g, p.b}) >= 145;
+    };
+
+    int bw = pillX1 - pillX0 + 1;
+    std::vector<int> colW(bw, 0);
+    for (int x = pillX0; x <= pillX1; ++x) {
+        int c = 0;
+        for (int y = sy0; y <= sy1; ++y) {
+            if (isWhiteOnRed(x, y)) c++;
+        }
+        colW[x - pillX0] = c;
+    }
+
+    struct Span { int x0, x1, y0, y1; };
+    std::vector<Span> spans;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && colW[i] >= 1);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int cx0 = pillX0 + st, cx1 = pillX0 + i - 1;
+            int cyMin = sy1, cyMax = sy0, maxCol = 0;
+            for (int ii = st; ii < i; ++ii) maxCol = std::max(maxCol, colW[ii]);
+            for (int y = sy0; y <= sy1; ++y) {
+                for (int x = cx0; x <= cx1; ++x) {
+                    if (isWhiteOnRed(x, y)) {
+                        if (y < cyMin) cyMin = y;
+                        if (y > cyMax) cyMax = y;
+                    }
+                }
+            }
+            int sh = cyMax - cyMin + 1;
+            int sw = cx1 - cx0 + 1;
+            if (sh > 22 && cyMax >= cy + 22) cyMin = cyMax - 19;
+            sh = cyMax - cyMin + 1;
+            if (maxCol >= 2 && sh >= 14 && sh <= 24) {
+                // Split adjacent digits on compact red pills if anti-aliasing bridges a 1px gap (`sw >= sh * 1.18`, e.g. `24` or `0米`)
+                if (sw >= 23 && sw >= (int)(sh * 1.18f)) {
+                    int midI = st + sw / 2;
+                    int bestSi = midI, bestCnt = 999;
+                    for (int si = std::max(st + 7, midI - 4); si <= std::min(i - 8, midI + 4); ++si) {
+                        if (colW[si] < bestCnt) { bestCnt = colW[si]; bestSi = si; }
+                    }
+                    int splitX = pillX0 + bestSi;
+                    spans.push_back({cx0, splitX - 1, cyMin, cyMax});
+                    spans.push_back({splitX + 1, cx1, cyMin, cyMax});
+                } else if (sw <= 26) {
+                    spans.push_back({cx0, cx1, cyMin, cyMax});
+                }
+            }
+            st = -1;
+        }
+    }
+
+    for (size_t startIdx = 0; startIdx < spans.size(); ++startIdx) {
+        int dist = 0, digitsRead = 0;
+        bool hasUnitMi = false;
+        for (size_t k = startIdx; k < spans.size(); ++k) {
+            if (k > startIdx && spans[k].x0 - spans[k - 1].x1 > 14) break;
+            int sw = spans[k].x1 - spans[k].x0 + 1;
+            int sh = spans[k].y1 - spans[k].y0 + 1;
+            if (digitsRead >= 1 && sw >= sh * 0.85f) {
+                hasUnitMi = true;
+                break;
+            }
+            int d = decodeBoldSansDigit(rgba, w, spans[k].x0, spans[k].y0, spans[k].x1, spans[k].y1, true);
+            if (d < 0) break;
+            dist = dist * 10 + d;
+            digitsRead++;
+            if (digitsRead >= 4) break;
+        }
+        if (digitsRead >= 1 && hasUnitMi && dist >= 5 && dist <= 2999) return dist;
+    }
+    return -1;
+}
+
+// Detect continuous vertical Interval Average-Speed Capsule (`区间车速` + `剩余公里/剩余米`, `x = 848..960, y = 170..366`)
+// directly below Amap's `(904, 96)` speedometer ball!
+// Populates `outInterval` with:
+//   - `isOverspeedRed`: true when capsule background turns crimson (`83 区间车速 / 981 剩余米` in `f2756`), false when blue (`117 / 7.8公里` in `f1556`)
+//   - `avgSpeedKmh`: upper white bold digits (`y = 176..228`, e.g. `117`, `83`)
+//   - `remainingMeters`: lower white bold digits + decimal + unit (`y = 276..354`, e.g. `7800` for `7.8公里`, `981` for `981米`)
+bool detectVerticalIntervalSpeedCapsule(const uint8_t* rgba, int w, int h, int navYShift, IntervalSpeedStatus& outInterval) {
+    outInterval = {};
+    if (navYShift != 0 || h < 720) return false;
+    int bluePx = 0, redPx = 0, totPx = 0;
+    for (int y = 178; y <= 362; y += 8) {
+        for (int x = 852; x <= 956; x += 8) {
+            totPx++;
+            Pixel q = getPx(rgba, w, x, y);
+            if (q.b >= 180 && q.r <= 58 && q.g >= 72 && (int)q.b - (int)q.r >= 135) bluePx++;
+            else if (q.r >= 190 && q.g <= 78 && q.b <= 78 && (int)q.r - (int)q.g >= 125) redPx++;
+        }
+    }
+    if (bluePx < totPx * 58 / 100 && redPx < totPx * 58 / 100) return false;
+
+    outInterval.active = true;
+    outInterval.isOverspeedRed = (redPx > bluePx);
+
+    auto isWhiteInk = [&](int x, int y) {
+        Pixel p = getPx(rgba, w, x, y);
+        return lumOf(p) >= 185 && std::min({p.r, p.g, p.b}) >= 145;
+    };
+
+    // 1) Read upper Interval Average Speed (`y = 176..228`, e.g. `117`, `83` km/h)
+    {
+        int x0 = 848, x1 = 960, y0 = 176, y1 = 228;
+        int bw = x1 - x0 + 1;
+        std::vector<int> col(bw, 0);
+        for (int x = x0; x <= x1; ++x) {
+            int c = 0;
+            for (int y = y0; y <= y1; ++y) if (isWhiteInk(x, y)) c++;
+            col[x - x0] = c;
+        }
+        int st = -1, avgVal = 0, avgDigs = 0;
+        for (int i = 0; i <= bw; ++i) {
+            bool on = (i < bw && col[i] >= 2);
+            if (on && st < 0) st = i;
+            else if (!on && st >= 0) {
+                int sx0 = x0 + st, sx1 = x0 + i - 1, sy0 = y1, sy1 = y0;
+                for (int y = y0; y <= y1; ++y)
+                    for (int x = sx0; x <= sx1; ++x)
+                        if (isWhiteInk(x, y)) { sy0 = std::min(sy0, y); sy1 = std::max(sy1, y); }
+                int sh = sy1 - sy0 + 1;
+                if (sh >= 28 && sh <= 46) {
+                    int d = decodeBoldSansDigit(rgba, w, sx0, sy0, sx1, sy1, true);
+                    if (d >= 0) { avgVal = avgVal * 10 + d; avgDigs++; }
+                    else { avgDigs = -99; break; }
+                }
+                st = -1;
+            }
+        }
+        if (avgDigs >= 1 && avgDigs <= 3 && avgVal >= 1 && avgVal <= 240) {
+            outInterval.avgSpeedKmh = avgVal;
+        }
+    }
+
+    // 2) Read lower Remaining Distance (`y = 276..326` + unit `y = 334..354`)
+    int x0 = 848, x1 = 960, y0 = 276, y1 = 326;
+    int bw = x1 - x0 + 1;
+    std::vector<int> col(bw, 0);
+    for (int x = x0; x <= x1; ++x) {
+        int c = 0;
+        for (int y = y0; y <= y1; ++y) if (isWhiteInk(x, y)) c++;
+        col[x - x0] = c;
+    }
+    struct Span { int x0, x1, y0, y1; };
+    std::vector<Span> spans;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && col[i] >= 2);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int sx0 = x0 + st, sx1 = x0 + i - 1, sy0 = y1, sy1 = y0;
+            for (int y = y0; y <= y1; ++y)
+                for (int x = sx0; x <= sx1; ++x)
+                    if (isWhiteInk(x, y)) { sy0 = std::min(sy0, y); sy1 = std::max(sy1, y); }
+            if (sy1 >= sy0) spans.push_back({sx0, sx1, sy0, sy1});
+            st = -1;
+        }
+    }
+    int intVal = 0, fracVal = 0, fracDigits = 0, digitsRead = 0;
+    bool seenDot = false;
+    for (const auto& sp : spans) {
+        int sw = sp.x1 - sp.x0 + 1, sh = sp.y1 - sp.y0 + 1;
+        if (!seenDot && digitsRead >= 1 && sw >= 4 && sw <= 11 && sh >= 4 && sh <= 11 && sp.y0 >= 310) {
+            seenDot = true;
+            continue;
+        }
+        if (sh < 28 || sh > 46) continue;
+        int d = decodeBoldSansDigit(rgba, w, sp.x0, sp.y0, sp.x1, sp.y1, true);
+        if (d < 0) { intVal = -1; break; }
+        if (!seenDot) intVal = intVal * 10 + d;
+        else { fracVal = fracVal * 10 + d; fracDigits++; }
+        digitsRead++;
+    }
+    if (digitsRead >= 1 && intVal >= 0) {
+        int uMinX = 999, uMaxX = 0;
+        for (int x = 852; x <= 956; ++x) {
+            int uc = 0;
+            for (int y = 334; y <= 354; ++y) if (isWhiteInk(x, y)) uc++;
+            if (uc >= 2) { uMinX = std::min(uMinX, x); uMaxX = std::max(uMaxX, x); }
+        }
+        bool isKm = seenDot || (uMaxX - uMinX + 1 >= 72);
+        if (isKm) {
+            double km = (double)intVal;
+            double sc = 1.0;
+            for (int k = 0; k < fracDigits; ++k) sc *= 10.0;
+            if (fracDigits > 0) km += (double)fracVal / sc;
+            outInterval.remainingMeters = (int)std::round(km * 1000.0);
+        } else {
+            outInterval.remainingMeters = intVal;
+        }
+    }
+    return true;
+}
+
+void detectSpeedLimitAlerts(const uint8_t* rgba, int w, int h, SceneMode mode, int turnCardBottomY,
+                            SpeedLimitAlert& outAlert, IntervalSpeedStatus& outInterval, int& outRoadLimit) {
+    outAlert = {};
+    outInterval = {};
+    outRoadLimit = 0;
+    if (mode != SceneMode::AmapNavigating && mode != SceneMode::AmapCruise) return;
+
+    // Note: Amap's speed-limit rings use a magenta-crimson gradient on the bottom arc (`RGB ~ 235, 33, 95..115`, e.g. `frame_000380`, `frame_000800`),
+    // so allow `p.b <= 122` while keeping `p.g <= 92` and `p.r - p.g >= 95`!
+    auto isRingRed = [](Pixel p) {
+        return p.r >= 175 && p.g <= 92 && p.b <= 122 &&
+               (int)p.r - (int)p.g >= 95 && (int)p.r - (int)p.b >= 68;
+    };
+
+    struct RingCand {
+        int cx, cy, rad, limitKmh;
+        int distMeters;
+        bool isInterval;
+        bool isRoadBadge;
+    };
+    std::vector<RingCand> cands;
+
+    for (int y = 42; y <= h - 30; y += 4) {
+        int xStart = (mode == SceneMode::AmapNavigating && y <= turnCardBottomY + 8) ? 820 : 180;
+        for (int x = xStart; x <= 1795; x += 4) {
+            if (!isRingRed(getPx(rgba, w, x, y))) continue;
+
+            int leftInner = x;
+            while (leftInner < x + 10 && leftInner < w - 55 && isRingRed(getPx(rgba, w, leftInner + 1, y))) {
+                leftInner++;
+            }
+            // Note: On 3-digit `(100)` / `(120)` speed rings (`s104112 f4584`), the leftmost black `'1'` stem sits just `3..5px`
+            // inside `leftInner` on the middle scan row `y`, so check `y` OR `y ± 7` (above/below the `'1'` serif where pure white
+            // ring interior `lum >= 195` is always exposed)!
+            int maxInnerWhite = lumOf(getPx(rgba, w, leftInner + 3, y));
+            if (y >= 8) maxInnerWhite = std::max(maxInnerWhite, lumOf(getPx(rgba, w, leftInner + 3, y - 7)));
+            if (y + 8 < h) maxInnerWhite = std::max(maxInnerWhite, lumOf(getPx(rgba, w, leftInner + 3, y + 7)));
+            if (maxInnerWhite < 195) continue;
+
+            int rightInner = -1;
+            for (int dx = 34; dx <= 64; ++dx) {
+                if (leftInner + dx < w && isRingRed(getPx(rgba, w, leftInner + dx, y))) {
+                    rightInner = leftInner + dx;
+                    break;
+                }
+            }
+            if (rightInner < 0) continue;
+
+            int cx = (leftInner + rightInner) / 2;
+
+            int topOuter = -1, botOuter = -1;
+            for (int dy = 14; dy <= 40; ++dy) {
+                if (y - dy >= 0 && isRingRed(getPx(rgba, w, cx, y - dy))) {
+                    topOuter = y - dy;
+                } else if (topOuter > 0) {
+                    break;
+                }
+            }
+            for (int dy = 14; dy <= 40; ++dy) {
+                if (y + dy < h && isRingRed(getPx(rgba, w, cx, y + dy))) {
+                    botOuter = y + dy;
+                } else if (botOuter > 0) {
+                    break;
+                }
+            }
+            if (topOuter < 0 || botOuter < 0) continue;
+
+            int vDiam = botOuter - topOuter + 1;
+            int hDiam = (rightInner - leftInner) + 9;
+            // True circular ring (`|vDiam - hDiam| <= 9`), rad in `21..37` (handles 68..70px large floating camera rings like `300米 (80)`!)
+            if (std::abs(vDiam - hDiam) > 9) continue;
+            int rad = (vDiam + hDiam) / 4;
+            if (rad < 21 || rad > 37) continue;
+            int cy = (topOuter + botOuter) / 2;
+
+            // Check 5 upper/side arc directions allowing ±2px radial tolerance BEFORE deduplicating,
+            // so a partial non-speed-limit red icon (`(R)` or `车道` sign) or off-center chord never shadows the real `(50)` ring!
+            int arcHits = 0;
+            static constexpr int kAx[5] = {-100, -71, 0, 71, 100};
+            static constexpr int kAy[5] = {0, -71, -100, -71, 0};
+            for (int k = 0; k < 5; ++k) {
+                bool dirHit = false;
+                for (int dr = -4; dr <= 1; ++dr) {
+                    int rTest = rad + dr;
+                    int ax = cx + (rTest * kAx[k]) / 100;
+                    int ay = cy + (rTest * kAy[k]) / 100;
+                    if (ax >= 0 && ax < w && ay >= 0 && ay < h && isRingRed(getPx(rgba, w, ax, ay))) {
+                        dirHit = true;
+                        break;
+                    }
+                }
+                if (dirHit) arcHits++;
+            }
+            if (arcHits < 4) continue;
+
+            bool dup = false;
+            for (const auto& c : cands) {
+                if (std::abs(cx - c.cx) <= 28 && std::abs(cy - c.cy) <= 28) { dup = true; break; }
+            }
+            if (dup) continue;
+
+            int limitKmh = readSpeedLimitInsideRing(rgba, w, cx, cy, rad);
+            if (limitKmh <= 0) {
+                // Retry `cy ± 1` in case the scan row `y` landed 1px off the true ring center (`s082838 f804, f807, f808`)
+                limitKmh = readSpeedLimitInsideRing(rgba, w, cx, cy + 1, rad);
+                if (limitKmh > 0) cy += 1;
+                else {
+                    limitKmh = readSpeedLimitInsideRing(rgba, w, cx, cy - 1, rad);
+                    if (limitKmh > 0) cy -= 1;
+                }
+            }
+            if (limitKmh <= 0) continue;
+
+            if (cy >= 575) {
+                cands.push_back({cx, cy, rad, limitKmh, -1, false, true});
+                continue;
+            }
+
+            int blueHeader = 0;
+            for (int by = std::max(0, cy - 68); by <= std::max(0, cy - 30); by += 4) {
+                for (int bx = std::max(0, cx - 95); bx <= std::min(w - 1, cx + 95); bx += 6) {
+                    Pixel bp = getPx(rgba, w, bx, by);
+                    if (bp.b >= 190 && bp.r <= 85 && bp.g >= 90) blueHeader++;
+                }
+            }
+            if (blueHeader >= 18) {
+                cands.push_back({cx, cy, rad, limitKmh, -1, true, false});
+                continue;
+            }
+
+            auto findWhitePillSpan = [&](int dir, int baseCx) -> int {
+                int dyTop = std::clamp((rad * 56) / 100, 14, 19);
+                int dyBot = std::clamp((rad * 54) / 100, 14, 18);
+                int span = 0, whiteCenterCols = 0, totalCols = 0;
+                for (int step = rad + 4; step <= rad + 158; step += 3) {
+                    int pxX = baseCx + dir * step;
+                    if (pxX < 120 || pxX >= w - 10) break;
+                    Pixel pTop = getPx(rgba, w, pxX, std::max(0, cy - dyTop));
+                    Pixel pBot = getPx(rgba, w, pxX, std::min(h - 1, cy + dyBot));
+                    Pixel pMid = getPx(rgba, w, pxX, cy);
+                    if (pMid.b >= 150 && pMid.r <= 95 && (int)pMid.b - pMid.r >= 65) {
+                        if (span == 0) return 0;
+                        break;
+                    }
+                    // Allow Amap's pink-tinted screen-edge overspeed vignette (`s104112 f6055`, where white pill `(251,194,187)` has `lum ~ 205, R - B ~ 64, G >= 175`)!
+                    auto isWhiteOrPinkPill = [](Pixel q) {
+                        int l = lumOf(q);
+                        return (l >= 206 && std::abs((int)q.r - q.b) <= 35) ||
+                               (l >= 196 && q.r >= 230 && q.g >= 172 && q.b >= 165 && (int)q.r - q.b <= 80);
+                    };
+                    if (isWhiteOrPinkPill(pTop) && isWhiteOrPinkPill(pBot)) {
+                        span = step;
+                        totalCols++;
+                        int lMid = lumOf(pMid);
+                        if (lMid >= 202 || lMid < 135) whiteCenterCols++;
+                    } else if (span > 0) {
+                        break;
+                    }
+                }
+                if (totalCols < 10 || whiteCenterCols * 100 / totalCols < 75) return 0;
+                return span;
+            };
+
+            auto findSiblingRingCenter = [&](int dir) -> int {
+                // Verify a genuine adjacent circular ring (`(压线)`, `(大灯)`, `(应急)`, `(ETC)`) whose interior is WHITE (`lum >= 185`),
+                // NEVER a solid red `多人被拍` text pill (whose interior at `(sx, cy+3)` is red `R>=165, G<=85`)!
+                for (int off = (int)(rad * 165 / 100); off <= (int)(rad * 215 / 100); off += 4) {
+                    int sx = cx + dir * off;
+                    if (sx - rad < 120 || sx + rad >= w - 10) continue;
+                    bool topR = isRingRed(getPx(rgba, w, sx, std::max(0, cy - rad + 2))) ||
+                                isRingRed(getPx(rgba, w, sx, std::max(0, cy - rad + 5)));
+                    bool botR = isRingRed(getPx(rgba, w, sx, std::min(h - 1, cy + rad - 1))) ||
+                                isRingRed(getPx(rgba, w, sx, std::min(h - 1, cy + rad + 2))) ||
+                                isRingRed(getPx(rgba, w, sx, std::min(h - 1, cy + rad - 4)));
+                    bool farR = isRingRed(getPx(rgba, w, sx + dir * (rad - 2), cy)) ||
+                                isRingRed(getPx(rgba, w, sx + dir * (rad - 5), cy));
+                    if (!topR || !botR || !farR) continue;
+                    // Inside a real white-interior enforcement ring (`(大灯)`, `(压线)`, `(应急)`), check 4 diagonal interior corners (`±rad*45/100`)
+                    // so center icon strokes (`大灯` black fill) never obscure the pure white ring corners!
+                    int dCorner = std::max(8, (rad * 45) / 100);
+                    int whitePts = 0, redFillPts = 0;
+                    for (int dy : {-dCorner, dCorner}) {
+                        for (int dx : {-dCorner, dCorner}) {
+                            Pixel ip = getPx(rgba, w, sx + dx, std::clamp(cy + dy, 0, h - 1));
+                            if (lumOf(ip) >= 190 && std::min({ip.r, ip.g, ip.b}) >= 160) whitePts++;
+                            if (ip.r >= 170 && ip.g <= 80 && ip.b <= 80) redFillPts++;
+                        }
+                    }
+                    if (whitePts >= 2 && redFillPts == 0) return sx;
+                }
+                return cx;
+            };
+
+            auto findRedPillSpan = [&](int dir, int baseCx) -> int {
+                int dyTop = std::clamp((rad * 54) / 100, 14, 18);
+                int dyBot = std::clamp((rad * 54) / 100, 14, 18);
+                auto isRedPillOrTextPx = [](Pixel p) {
+                    // Solid red pill background (`R>=155, R-G>=80`), white glyph stroke (`lum>=185`),
+                    // OR pink anti-aliased white-on-red glyph edge (`R>=175 && R>=G+28 && R>=B+25`)!
+                    if (lumOf(p) >= 185 && std::min({p.r, p.g, p.b}) >= 140) return true;
+                    return p.r >= 155 && (int)p.r - (int)p.g >= 28 && (int)p.r - (int)p.b >= 25;
+                };
+                int span = 0, redCols = 0;
+                for (int step = rad + 4; step <= rad + 185; step += 3) {
+                    int pxX = baseCx + dir * step;
+                    if (pxX < 120 || pxX >= w - 10) break;
+                    Pixel pTop = getPx(rgba, w, pxX, std::max(0, cy - dyTop));
+                    Pixel pMid = getPx(rgba, w, pxX, std::min(h - 1, cy + 3));
+                    Pixel pBot = getPx(rgba, w, pxX, std::min(h - 1, cy + dyBot));
+                    bool hasPureRed = (pTop.r >= 165 && pTop.g <= 82 && (int)pTop.r - (int)pTop.g >= 90) ||
+                                      (pMid.r >= 165 && pMid.g <= 82 && (int)pMid.r - (int)pMid.g >= 90) ||
+                                      (pBot.r >= 165 && pBot.g <= 82 && (int)pBot.r - (int)pBot.g >= 90);
+                    if (isRedPillOrTextPx(pTop) && isRedPillOrTextPx(pBot) && (hasPureRed || redCols >= 2)) {
+                        span = step;
+                        if (hasPureRed) redCols++;
+                    } else if (span > 0) {
+                        break;
+                    }
+                }
+                return (redCols >= 10) ? span : 0;
+            };
+
+            int leftAnchorCx  = findSiblingRingCenter(-1);
+            int rightAnchorCx = findSiblingRingCenter(+1);
+
+            int leftSpan  = findWhitePillSpan(-1, leftAnchorCx);
+            int rightSpan = findWhitePillSpan(+1, rightAnchorCx);
+            int leftRedSpan  = (leftSpan == 0)  ? findRedPillSpan(-1, leftAnchorCx)  : 0;
+            int rightRedSpan = (rightSpan == 0) ? findRedPillSpan(+1, rightAnchorCx) : 0;
+
+            if (leftSpan >= rad + 42) {
+                int dist = readPillDistanceMeters(rgba, w, leftAnchorCx - leftSpan - 12, leftAnchorCx - rad - 3, cy);
+                if (dist > 0) {
+                    cands.push_back({cx, cy, rad, limitKmh, dist, false, false});
+                }
+            } else if (rightSpan >= rad + 42) {
+                int dist = readPillDistanceMeters(rgba, w, rightAnchorCx + rad + 3, rightAnchorCx + rightSpan + 12, cy);
+                if (dist > 0) {
+                    cands.push_back({cx, cy, rad, limitKmh, dist, false, false});
+                }
+            } else if (leftRedSpan >= rad + 48) {
+                int dist = readRedPillDistanceMeters(rgba, w, h, leftAnchorCx - leftRedSpan - 10, leftAnchorCx - rad - 2, cy);
+                if (dist > 0) {
+                    cands.push_back({cx, cy, rad, limitKmh, dist, false, false});
+                }
+            } else if (rightRedSpan >= rad + 48) {
+                int dist = readRedPillDistanceMeters(rgba, w, h, rightAnchorCx + rad + 2, rightAnchorCx + rightRedSpan + 10, cy);
+                if (dist > 0) {
+                    cands.push_back({cx, cy, rad, limitKmh, dist, false, false});
+                }
+            } else if (mode == SceneMode::AmapNavigating && cx >= 830 && cx <= 985 && cy >= 155 && cy <= 265) {
+                cands.push_back({cx, cy, rad, limitKmh, -1, false, true});
+            }
+        }
+    }
+
+    int bestScore = -999999;
+    for (const auto& c : cands) {
+        if (c.isRoadBadge) {
+            outRoadLimit = c.limitKmh;
+            continue;
+        }
+        int score = c.cy * 10 + (c.distMeters > 0 ? (3000 - c.distMeters) : 500) + (c.isInterval ? 800 : 0);
+        if (score > bestScore) {
+            bestScore = score;
+            outAlert.active = true;
+            outAlert.limitKmh = c.limitKmh;
+            outAlert.distanceMeters = c.distMeters;
+            outAlert.isIntervalZone = c.isInterval;
+            outAlert.cx = c.cx;
+            outAlert.cy = c.cy;
+        }
+    }
+
+    // ALWAYS detect the continuous vertical `区间测速` capsule (`x = 848..960, y = 170..366`) independently,
+    // EVEN when a point camera (`(120)(压线) 385米` in `f1556`) is simultaneously active!
+    if (mode == SceneMode::AmapNavigating) {
+        if (detectVerticalIntervalSpeedCapsule(rgba, w, h, (turnCardBottomY > 380 ? 124 : 0), outInterval)) {
+            outInterval.limitKmh = outRoadLimit;
+        }
+    }
+}
+
+void extractTurnCardLaneBar(const uint8_t* rgba, int w, int h, SceneMode mode,
+                            int navLaneTopY, int navCardBottomY, LaneBarResult& outLaneBar) {
+    outLaneBar = {};
+    if (mode != SceneMode::AmapNavigating || navLaneTopY <= 0 || navCardBottomY <= navLaneTopY + 40) return;
+
+    int y0 = navLaneTopY + 10;
+    int y1 = std::min(h - 2, std::min(navLaneTopY + 70, navCardBottomY - 8));
+    if (y1 <= y0 + 36) return;
+    int x0 = 225;
+    int x1 = 745;
+
+    // Sample left & right card margins (`x=200, 760` — NEVER `x=480` where the center lane arrow stem sits on 3-lane & 5-lane roads!):
+    Pixel bgL = getPx(rgba, w, 200, y0 + 18);
+    Pixel bgL2 = getPx(rgba, w, 200, std::min(h - 2, y0 + 42));
+    Pixel bgR = getPx(rgba, w, 760, y0 + 18);
+    Pixel bgR2 = getPx(rgba, w, 760, std::min(h - 2, y0 + 42));
+    if (!isDarkNavyCard(bgL) || !isDarkNavyCard(bgR) || !isDarkNavyCard(bgL2) || !isDarkNavyCard(bgR2)) return;
+
+    // Verify genuine lane-compartment background across `y0 + 18` & `y0 + 42`:
+    //   1) Amap's lane compartment (`y ~ 232..294` on 1-line cards, or `y ~ 280..344` on 2-line `[出口 O]` cards!)
+    //      is ALWAYS rendered slightly darker than or equal to the upper turn-card body (`topCardRef` at `navLaneTopY - 48`),
+    //      whereas 3D night-map roads below a compact turn card (`s094036 f183..206`, `s103925 f077` `(38,45,54)` vs card `(17,21,30)`)
+    //      are ALWAYS BRIGHTER than the upper turn card (`roadLum >= topCardLum + 12`)!
+    //   2) At least 26 of 46 columns across `x = 215..755` must match `bgL` (allowing up to 20 columns occupied by 2..8 lane arrow glyphs!).
+    Pixel topCardRef = getPx(rgba, w, 200, std::max(28, navLaneTopY - 48));
+    int topCardLum = lumOf(topCardRef);
+    int bgLum = std::min({lumOf(bgL), lumOf(bgL2), lumOf(bgR), lumOf(bgR2)});
+    if (bgLum > topCardLum + ((bgLum <= 12) ? 8 : 2)) return;
+
+    int uniformCols = 0;
+    for (int sx = 215; sx <= 755; sx += 12) {
+        Pixel q1 = getPx(rgba, w, sx, std::min(h - 2, y0 + 18));
+        Pixel q2 = getPx(rgba, w, sx, std::min(h - 2, y0 + 42));
+        bool ok1 = isDarkNavyCard(q1) && std::abs(lumOf(q1) - bgLum) <= 9 &&
+                   std::abs((int)q1.r - (int)bgL.r) <= 8 && std::abs((int)q1.b - (int)bgL.b) <= 9;
+        bool ok2 = isDarkNavyCard(q2) && std::abs(lumOf(q2) - bgLum) <= 9 &&
+                   std::abs((int)q2.r - (int)bgL.r) <= 8 && std::abs((int)q2.b - (int)bgL.b) <= 9;
+        if (ok1 || ok2) uniformCols++;
+    }
+    if (uniformCols < 26) return;
+
+    int spanW = x1 - x0 + 1;
+    std::vector<int> colMaxDelta(spanW, 0);
+    std::vector<int> colCountFg(spanW, 0);
+
+    for (int x = x0; x <= x1; ++x) {
+        int maxD = 0, fg = 0;
+        for (int y = y0; y <= y1; ++y) {
+            int d = lumOf(getPx(rgba, w, x, y)) - bgLum;
+            if (d > maxD) maxD = d;
+            if (d >= 24) fg++;
+        }
+        colMaxDelta[x - x0] = maxD;
+        colCountFg[x - x0] = fg;
+    }
+
+    struct Glyph { int x0, x1, maxDelta; };
+    std::vector<Glyph> glyphs;
+    int st = -1, curMax = 0;
+    for (int i = 0; i <= spanW; ++i) {
+        bool on = (i < spanW && colCountFg[i] >= 5);
+        if (on) {
+            if (st < 0) { st = i; curMax = 0; }
+            if (colMaxDelta[i] > curMax) curMax = colMaxDelta[i];
+        } else if (st >= 0) {
+            int gw = i - st;
+            int gx0 = x0 + st, gx1 = x0 + i - 1;
+            // Filter out Amap's `|未划线|` unmarked-shoulder label (`s104112 f1556`):
+            // `未划线` is a narrow (`gw <= 18`), dim (`curMax < 105`) vertical text stack flanked ~10..13px on BOTH left and right
+            // by thin 2..4px dashed vertical border lines (`colCountFg >= 5`), whereas real lane arrows have NO flanking dashed bars!
+            bool isUnmarkedShoulderText = false;
+            if (gw <= 19 && curMax < 105) {
+                bool leftDash = false, rightDash = false;
+                for (int dx = 8; dx <= 16; ++dx) {
+                    if (st - dx >= 0 && colCountFg[st - dx] >= 5 && (st - dx - 3 < 0 || colCountFg[st - dx - 3] < 3)) leftDash = true;
+                    if (i - 1 + dx < spanW && colCountFg[i - 1 + dx] >= 5 && (i - 1 + dx + 3 >= spanW || colCountFg[i - 1 + dx + 3] < 3)) rightDash = true;
+                }
+                if (leftDash && rightDash) isUnmarkedShoulderText = true;
+            }
+            if (!isUnmarkedShoulderText && gw >= 12 && gw <= 64) {
+                glyphs.push_back({gx0, gx1, curMax});
+            }
+            st = -1;
+        }
+    }
+
+    if (glyphs.size() < 2 || glyphs.size() > 10) return;
+
+    outLaneBar.active = true;
+    for (const auto& gl : glyphs) {
+        LaneItem item;
+        item.active = (gl.maxDelta >= 110);
+
+        // Classify lane arrow direction using FULL glyph height (`y0 + 4 .. y1 - 6`) and lateral asymmetry:
+        // - Straight arrow (`↑`) is symmetric around `midX` (`|leftAll - rightAll| <= 14`),
+        // - Left-turn (`↰`) has horizontal hook extending left (`leftTop >> rightTop` AND stem sits right of `midX`),
+        // - Right-turn (`↱`) or Straight+Right (`↑↱`) has horizontal hook extending right (`rightTop >> leftTop`)!
+        int gw = gl.x1 - gl.x0 + 1;
+        // Find vertical stem X (column with highest foreground count in lower half `y0 + 26 .. y1 - 6`):
+        int stemX = (gl.x0 + gl.x1) / 2;
+        int bestLowCnt = -1;
+        for (int x = gl.x0; x <= gl.x1; ++x) {
+            int lc = 0;
+            for (int y = y0 + 24; y <= y1 - 4; ++y) {
+                if (lumOf(getPx(rgba, w, x, y)) - bgLum >= 24) lc++;
+            }
+            if (lc > bestLowCnt) { bestLowCnt = lc; stemX = x; }
+        }
+        int leftFlank = 0, rightFlank = 0;
+        for (int y = y0 + 2; y <= y0 + 34; ++y) {
+            for (int x = gl.x0; x <= gl.x1; ++x) {
+                if (lumOf(getPx(rgba, w, x, y)) - bgLum >= 24) {
+                    if (x < stemX - 4) leftFlank++;
+                    else if (x > stemX + 4) rightFlank++;
+                }
+            }
+        }
+        if (gw >= 18 && leftFlank > rightFlank + 12) item.primary = ArrowDir::Left;
+        else if (gw >= 18 && rightFlank > leftFlank + 12) item.primary = ArrowDir::Right;
+        else item.primary = ArrowDir::Straight;
+
+        outLaneBar.lanes.push_back(item);
+    }
+
+    int cropX0 = std::max(180, glyphs.front().x0 - 10);
+    int cropX1 = std::min(785, glyphs.back().x1 + 10);
+    int cw = cropX1 - cropX0 + 1;
+    int ch = y1 - y0 + 1;
+    outLaneBar.cropW = cw;
+    outLaneBar.cropH = ch;
+    outLaneBar.hudRgba.resize((size_t)cw * ch * 4, 0);
+
+    for (int y = 0; y < ch; ++y) {
+        for (int x = 0; x < cw; ++x) {
+            Pixel p = getPx(rgba, w, cropX0 + x, y0 + y);
+            int d = lumOf(p) - bgLum;
+            uint8_t* dst = &outLaneBar.hudRgba[((size_t)y * cw + x) * 4];
+            if (d <= 18) {
+                dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+            } else if (d >= 110) {
+                uint8_t v = (uint8_t)std::min(255, 185 + d / 2);
+                dst[0] = v; dst[1] = v; dst[2] = v; dst[3] = 255;
+            } else {
+                uint8_t v = (uint8_t)std::clamp(d * 2 + 28, 72, 138);
+                dst[0] = v; dst[1] = v; dst[2] = (uint8_t)std::min(255, v + 10); dst[3] = 220;
+            }
+        }
+    }
+}
+
+void extractJunctionDetailCard(const uint8_t* rgba, int w, int h, SceneMode mode, bool navTopButtonsOpen, JunctionDetailResult& outJunc) {
+    outJunc = {};
+    if (mode != SceneMode::AmapNavigating || w < 1920 || h < 720) return;
+
+    int yShift = navTopButtonsOpen ? 124 : 0;
+    // In Amap CarPlay, when an enlarged 2D/3D intersection detail card opens:
+    //   - Top dark-navy turn header ends cleanly around `y = 182..188 + yShift`,
+    //   - Below `ySeam = 186 + yShift`, the junction graphic spans `x = 162..798` down to `y ~ 596..640`,
+    //   - When `yShift == 0`, Amap hides the bottom-left frosted ETA card (`09:31 到达` white text at `x = 185..410, y = 585..675`).
+    int ySeam = 186 + yShift;
+    if (ySeam + 220 >= h) return;
+
+    int seamContrast = 0, nonNavyBelow = 0;
+    for (int x = 210; x <= 750; x += 36) {
+        Pixel pAbove = getPx(rgba, w, x, ySeam - 12);
+        Pixel pBelow = getPx(rgba, w, x, ySeam + 16);
+        bool topOk = isDarkNavyCard(pAbove) || lumOf(pAbove) >= 120;
+        bool botNavy = isDarkNavyCard(pBelow) && pBelow.r <= 44 && pBelow.b <= 82;
+        int diff = std::abs((int)pAbove.r - pBelow.r) + std::abs((int)pAbove.g - pBelow.g) + std::abs((int)pAbove.b - pBelow.b);
+        if (topOk && diff >= 42) seamContrast++;
+        if (!botNavy) nonNavyBelow++;
+    }
+    if (seamContrast < 9 || nonNavyBelow < 10) return;
+
+    // Reject normal navigation frames that have the frosted bottom-left ETA card (`18:05 到达` white digits at `y = 585..665`)
+    // OR `是否继续前往途经点?` modal dialog (`white/blue` buttons at `y = 430..650`)!
+    if (!navTopButtonsOpen) {
+        int etaWhite = 0;
+        for (int y = 590; y <= 665; y += 6) {
+            for (int x = 185; x <= 390; x += 12) {
+                Pixel q = getPx(rgba, w, x, y);
+                if (lumOf(q) >= 200 && std::min({q.r, q.g, q.b}) >= 185) etaWhite++;
+            }
+        }
+        if (etaWhite >= 10) return;
+    }
+
+    // Verify sharp left & right vertical card edges (`x ~ 160` vs `x ~ 150`, and `x ~ 798` vs `x ~ 810`) across the junction graphic
+    // AND locate the exact bottom edge `yBot` (`y = 440..645`):
+    int cardEdgeVotes = 0;
+    int lastCardY = ySeam + 40;
+    for (int y = ySeam + 30; y <= std::min(h - 16, 650); y += 16) {
+        int dLeft = 0, dRight = 0;
+        for (int sx = 152; sx <= 165; ++sx) {
+            Pixel a = getPx(rgba, w, sx, y), b = getPx(rgba, w, sx + 5, y);
+            dLeft = std::max(dLeft, std::abs((int)a.r - b.r) + std::abs((int)a.g - b.g) + std::abs((int)a.b - b.b));
+        }
+        for (int sx = 794; sx <= 807; ++sx) {
+            Pixel a = getPx(rgba, w, sx, y), b = getPx(rgba, w, sx + 5, y);
+            dRight = std::max(dRight, std::abs((int)a.r - b.r) + std::abs((int)a.g - b.g) + std::abs((int)a.b - b.b));
+        }
+        if (dLeft >= 24 || dRight >= 24) {
+            if (dLeft >= 24 && dRight >= 20) cardEdgeVotes++;
+            lastCardY = y;
+        }
+    }
+    if (cardEdgeVotes < 6 || lastCardY - ySeam < 210) return;
+
+    // Refine bottom edge where the card transitions back to dark/grey map background (`x = 320..640`)
+    for (int y = std::max(ySeam + 220, lastCardY - 40); y <= std::min(h - 6, lastCardY + 24); y += 4) {
+        int stepSum = 0;
+        for (int x : {260, 380, 500, 620, 720}) {
+            Pixel a = getPx(rgba, w, x, y), b = getPx(rgba, w, x, y + 4);
+            stepSum += std::abs((int)a.r - b.r) + std::abs((int)a.g - b.g) + std::abs((int)a.b - b.b);
+        }
+        if (stepSum >= 140) {
+            lastCardY = y;
+            break;
+        }
+    }
+
+    int srcX0 = 166, srcX1 = 794;
+    int srcY0 = ySeam + 4;
+    int srcY1 = std::clamp(lastCardY - 4, srcY0 + 180, h - 8);
+    int srcW = srcX1 - srcX0 + 1;
+    int srcH = srcY1 - srcY0 + 1;
+
+    // Verify presence of a vivid route guidance arrow (golden yellow `R>=180, G>=140, B<=75`, bright cyan-blue `B>=200`,
+    // OR thick pure-white 3D maneuver arrow with blue/dark outline inside a road scene)
+    // so frosted grey/blue CarPlay popups NEVER false-trigger as a junction map!
+    int routeArrowPx = 0, roadBedPx = 0;
+    for (int y = srcY0 + 16; y <= srcY1 - 16; y += 6) {
+        for (int x = srcX0 + 24; x <= srcX1 - 24; x += 6) {
+            Pixel p = getPx(rgba, w, x, y);
+            int lum = lumOf(p);
+            bool yellowArrow = (p.r >= 180 && p.g >= 140 && p.b <= 75 && (int)p.r + p.g >= (int)p.b * 5);
+            bool cyanArrow   = (p.b >= 195 && p.g >= 120 && p.r <= 105 && (int)p.b - p.r >= 95);
+            bool greenArrow  = (p.g >= 185 && p.r <= 80 && (int)p.g - p.r >= 110 && p.b >= 95);
+            if (yellowArrow || cyanArrow || greenArrow) routeArrowPx++;
+            if (lum >= 26 && lum <= 98 && (std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b})) <= 36) roadBedPx++;
+        }
+    }
+    if (routeArrowPx < 14 || roadBedPx < 40) return;
+
+    // Pre-convert into a clean, high-contrast HUD-native schematic (`212 x H`, ~3x area-averaged downsample):
+    //   - Sage green turf / bright daytime sky (`y < srcY0 + srcH/2 && lum >= 165`) -> optically subtle dark HUD fill (zero windshield glare!)
+    //   - Dark road asphalt & white lane curbs -> crisp dark HUD road bed + bright white lane markings!
+    //   - Golden / cyan / emerald route arrow -> vivid luminous HUD amber-gold / cyan!
+    int dstW = 212;
+    int dstH = std::clamp((srcH * dstW) / std::max(1, srcW), 96, 138);
+    outJunc.active = true;
+    outJunc.cropW = dstW;
+    outJunc.cropH = dstH;
+    outJunc.hudRgba.resize((size_t)dstW * dstH * 4, 0);
+
+    // Detect whether this is a 3D realistic card with a bright sky band along the top (`y = srcY0..srcY0+20`),
+    // vs a 2D vector green-turf card (`95米 进入 支路`, where upper white pixels are horizontal road curbs & crosswalks, NOT sky!):
+    int topSkyCols = 0, topTotCols = 0;
+    for (int sx = srcX0 + 16; sx <= srcX1 - 16; sx += 12) {
+        topTotCols++;
+        Pixel tp = getPx(rgba, w, sx, srcY0 + 10);
+        bool gTrf = (tp.g >= 108 && (int)tp.g - tp.r >= 28 && (int)tp.g - tp.b >= 10);
+        if (!gTrf && lumOf(tp) >= 155 && (int)tp.b >= (int)tp.r - 12) topSkyCols++;
+    }
+    bool has3DSkyBand = (topTotCols > 0 && topSkyCols * 100 / topTotCols >= 45);
+
+    for (int dy = 0; dy < dstH; ++dy) {
+        int sy0 = srcY0 + (dy * srcH) / dstH;
+        int sy1 = std::min(srcY1, sy0 + 2);
+        for (int dx = 0; dx < dstW; ++dx) {
+            int sx0 = srcX0 + (dx * srcW) / dstW;
+            int sx1 = std::min(srcX1, sx0 + 2);
+            // Sample 2x2 neighborhood and prioritize sharp arrow/lane features over background turf/sky
+            Pixel bestP = getPx(rgba, w, (sx0 + sx1) / 2, (sy0 + sy1) / 2);
+            int bestFeat = 0;
+            for (int sy : {sy0, sy1}) {
+                for (int sx : {sx0, sx1}) {
+                    Pixel q = getPx(rgba, w, sx, sy);
+                    int ql = lumOf(q);
+                    bool yArr = (q.r >= 175 && q.g >= 130 && q.b <= 90 && (int)q.r - q.b >= 95);
+                    bool cArr = (q.b >= 195 && q.g >= 120 && q.r <= 110 && (int)q.b - q.r >= 90) ||
+                                (q.g >= 185 && q.r <= 80 && (int)q.g - q.r >= 110 && q.b >= 95);
+                    bool gTrf = (q.g >= 108 && (int)q.g - q.r >= 28 && (int)q.g - q.b >= 10);
+                    bool uSky = (has3DSkyBand && dy < dstH * 40 / 100 && ql >= 165 && (int)q.b >= (int)q.r - 10);
+                    bool wLin = (!gTrf && !uSky && ql >= 152 && (std::max({q.r, q.g, q.b}) - std::min({q.r, q.g, q.b})) <= 42);
+                    int feat = yArr ? 4 : (cArr ? 3 : (wLin ? 2 : (!gTrf && !uSky && ql <= 104 ? 1 : 0)));
+                    if (feat > bestFeat) { bestFeat = feat; bestP = q; }
+                }
+            }
+            Pixel p = bestP;
+            uint8_t* dst = &outJunc.hudRgba[((size_t)dy * dstW + dx) * 4];
+            int lum = lumOf(p);
+            bool isYellowArrow = (p.r >= 175 && p.g >= 130 && p.b <= 90 && (int)p.r - p.b >= 95);
+            bool isCyanArrow   = (p.b >= 195 && p.g >= 120 && p.r <= 110 && (int)p.b - p.r >= 90) ||
+                                 (p.g >= 185 && p.r <= 80 && (int)p.g - p.r >= 110 && p.b >= 95);
+            bool isGreenTurf   = (p.g >= 108 && (int)p.g - p.r >= 28 && (int)p.g - p.b >= 10);
+            bool isUpperSky    = (has3DSkyBand && dy < dstH * 40 / 100 && lum >= 155 && (int)p.b >= (int)p.r - 12);
+            bool isWhiteLine   = (!isGreenTurf && !isUpperSky && lum >= 152 &&
+                                  (std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b})) <= 42);
+            bool isRoadAsphalt = (!isGreenTurf && !isUpperSky && lum <= 108 &&
+                                  (std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b})) <= 38);
+
+            if (isYellowArrow) {
+                dst[0] = 255; dst[1] = 214; dst[2] = 28; dst[3] = 255;
+            } else if (isCyanArrow) {
+                dst[0] = 52; dst[1] = 218; dst[2] = 255; dst[3] = 255;
+            } else if (isWhiteLine) {
+                uint8_t v = (uint8_t)std::clamp(lum + 38, 200, 255);
+                dst[0] = v; dst[1] = v; dst[2] = v; dst[3] = 248;
+            } else if (isRoadAsphalt) {
+                dst[0] = 38; dst[1] = 48; dst[2] = 64; dst[3] = 236;
+            } else if (isGreenTurf || isUpperSky) {
+                // Matte bright green turf & daytime sky into dark HUD background (zero windshield glare!)
+                dst[0] = 12; dst[1] = 18; dst[2] = 26; dst[3] = 150;
+            } else {
+                dst[0] = (uint8_t)std::min(75, p.r / 3);
+                dst[1] = (uint8_t)std::min(82, p.g / 3);
+                dst[2] = (uint8_t)std::min(95, p.b / 3);
+                dst[3] = 175;
+            }
+        }
+    }
+}
+
+// Ultra-fast (< 2 us) check of whether Amap's fixed `(904, 96)` speedometer ball has turned crimson-red on overspeed!
+// Runs on EVERY `AmapNavigating` frame even when `skipVisualSpeed == true` (live BMW SOME/IP speed connected):
+//   - Night overspeed ball (`f1119, f2664, f2756`): inner fill is dark crimson/maroon (`R = 45..125, G <= 35, B <= 35, R - B >= 26`)
+//     surrounded by a vivid red progress arc at `r = 59..63` (`R >= 180, G <= 65, B <= 65`)!
+//   - Daytime overspeed ball: solid crimson fill (`R >= 175, G <= 85, B <= 85, R - G >= 95`)!
+bool detectAmapSpeedometerBallOverspeed(const uint8_t* rgba, int w, int h, SceneMode mode) {
+    if (mode != SceneMode::AmapNavigating || h < 170 || w < 980) return false;
+    const int cx = 904, cy = 96;
+    int innerRed = 0;
+    for (int dy : {-26, 0, 24}) {
+        for (int dx : {-44, 44}) {
+            Pixel p = getPx(rgba, w, cx + dx, cy + dy);
+            if ((p.r >= 42 && p.g <= 42 && p.b <= 42 && (int)p.r - (int)p.g >= 24 && (int)p.r - (int)p.b >= 24) ||
+                (p.r >= 175 && p.g <= 90 && p.b <= 90 && (int)p.r - (int)p.g >= 90)) {
+                innerRed++;
+            }
+        }
+    }
+    int outerRedArc = 0;
+    static constexpr int kCos[8] = {100, 71, 0, -71, -100, -71, 0, 71};
+    static constexpr int kSin[8] = {0, 71, 100, 71, 0, -71, -100, -71};
+    for (int k = 0; k < 8; ++k) {
+        for (int r : {59, 62}) {
+            Pixel p = getPx(rgba, w, cx + (r * kCos[k]) / 100, cy + (r * kSin[k]) / 100);
+            if (p.r >= 175 && p.g <= 65 && p.b <= 65 && (int)p.r - (int)p.g >= 115) {
+                outerRedArc++;
+                break;
+            }
+        }
+    }
+    return (innerRed >= 4 && outerRedArc >= 3) || (innerRed >= 5 && outerRedArc >= 2) || outerRedArc >= 6;
+}
+
+// Read Amap's speedometer ball in Navigating mode (`(904, 96)` or `(904, 220)` when top bar is open).
+// Supports all 5 Amap speedometer ball themes:
+//   1) Normal daytime white ball + bold blue digits (`53 km/h`),
+//   2) Night mode dark navy ball (`12..34, 23..47, 43..70`) + crisp white digits (`47 km/h`),
+//   3) Eco/progress solid blue ball + crisp white digits (`12 km/h`),
+//   4) Green-wave cruise solid emerald ball + crisp white digits (`70 km/h`),
+//   5) Overspeed solid/dark crimson ball (`45..235, 10..35, 10..35` in `f2664, f2756`) + crisp white digits (`84 / 89 km/h`)!
+int readAmapNavSpeedometerBall(const uint8_t* rgba, int w, int h, SceneMode mode, bool /*navTopButtonsOpen*/) {
+    if (mode != SceneMode::AmapNavigating) return -1;
+    // Note: Even when `"退出导航 | 播报模式"` opens at `x=160..710` (`s094737 f125`, `s012525 f588`), Amap's speedometer ball
+    // at `x = 904` NEVER shifts down — it ALWAYS stays right at `(904, 96)`!
+    int cx = 904;
+    int cy = 96;
+    if (cy + 52 >= h || cx + 56 >= w) return -1;
+
+    int whiteBg = 0, coloredBg = 0, pastelGreenBg = 0;
+    for (int dy : {-26, 0, 24}) {
+        for (int dx : {-44, 44}) {
+            Pixel p = getPx(rgba, w, cx + dx, cy + dy);
+            int lum = lumOf(p);
+            if (lum >= 208 && std::abs((int)p.r - p.b) <= 32) whiteBg++;
+            else if (p.g >= 165 && p.r >= 90 && p.r <= 145 && p.b >= 135 && (int)p.g >= (int)p.r + 45) pastelGreenBg++;
+            else if ((p.b >= 180 && p.r <= 95 && (int)p.b - p.r >= 95) ||
+                     (p.g >= 140 && p.r <= 85 && (int)p.g - p.r >= 75) ||
+                     (p.r >= 185 && p.g <= 90 && (int)p.r - p.g >= 95) ||
+                     (p.r >= 42 && p.g <= 42 && p.b <= 42 && (int)p.r - p.g >= 24 && (int)p.r - p.b >= 24) ||
+                     (p.g >= 115 && p.r <= 65 && (int)p.g - p.r >= 68 && (int)p.g - p.b >= 25) ||
+                     (p.r >= 38 && p.g <= 42 && p.b <= 44 && (int)p.r - p.g >= 14 && (int)p.r - p.b >= 10) ||
+                     (p.r <= 52 && p.g >= 8 && p.g <= 68 && p.b >= 22 && p.b <= 95 && (int)p.b >= (int)p.r + 9)) coloredBg++;
+        }
+    }
+    if (whiteBg < 4 && coloredBg < 4 && pastelGreenBg < 4) return -1;
+    bool blueInkOnPastelGreen = (pastelGreenBg >= 4 && pastelGreenBg >= coloredBg);
+    bool whiteInkOnColored = (!blueInkOnPastelGreen && coloredBg > whiteBg);
+
+    auto isSpeedFg = [&](int x, int y) -> bool {
+        Pixel p = getPx(rgba, w, x, y);
+        if (blueInkOnPastelGreen) return (p.b >= 195 && (int)p.b - (int)p.g >= 24 && (int)p.b - (int)p.r >= 65);
+        if (whiteInkOnColored) return lumOf(p) >= 195;
+        return (p.b >= 175 && p.r <= 115 && (int)p.b - p.r >= 80) ||
+               (p.r >= 175 && p.g <= 95 && (int)p.r - p.g >= 85);
+    };
+
+    // Keep `sx0 = 866 .. sx1 = 942` safely inside the `rad=56` ball interior so Amap's outer white progress ring
+    // (`s094036 f356` `'28 km/h'` arc at `x=852..862`) NEVER adds an extra left span!
+    int sx0 = 866, sx1 = 942, sy0 = cy - 38, sy1 = cy + 16;
+    int bw = sx1 - sx0 + 1;
+    std::vector<int> col(bw, 0);
+    for (int x = sx0; x <= sx1; ++x) {
+        int c = 0;
+        for (int y = sy0; y <= sy1; ++y) if (isSpeedFg(x, y)) c++;
+        col[x - sx0] = c;
+    }
+
+    struct Span { int x0, x1, y0, y1; };
+    std::vector<Span> spans;
+    int st = -1;
+    for (int i = 0; i <= bw; ++i) {
+        bool on = (i < bw && col[i] >= 3);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int x0 = sx0 + st, x1 = sx0 + i - 1;
+            int yMin = sy1, yMax = sy0;
+            for (int y = sy0; y <= sy1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    if (isSpeedFg(x, y)) {
+                        if (y < yMin) yMin = y;
+                        if (y > yMax) yMax = y;
+                    }
+                }
+            }
+            if (yMax - yMin + 1 >= 28 && yMax - yMin + 1 <= 54) {
+                spans.push_back({x0, x1, yMin, yMax});
+            }
+            st = -1;
+        }
+    }
+    if (spans.empty() || spans.size() > 3) return -1;
+
+    static constexpr uint8_t kTemplates[10][7][5] = {
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,0,0,0,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{0,0,1,1,0},{0,1,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0}},
+        {{0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0},{1,1,0,0,0},{1,1,1,1,1}},
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        {{0,0,0,1,1},{0,0,1,1,1},{0,1,0,1,1},{1,0,0,1,1},{1,1,1,1,1},{0,0,0,1,1},{0,0,0,1,1}},
+        {{1,1,1,1,1},{1,1,0,0,0},{1,1,1,1,0},{0,0,0,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        {{0,1,1,1,0},{1,1,0,0,0},{1,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,1,0,0},{0,1,1,0,0},{0,1,1,0,0},{0,1,0,0,0}},
+        {{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,1,1},{0,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0}},
+    };
+    static constexpr uint8_t kAlt3[7][5] = {
+        {0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}
+    };
+
+    int val = 0;
+    for (const auto& sp : spans) {
+        int dw = sp.x1 - sp.x0 + 1, dh = sp.y1 - sp.y0 + 1;
+        float aspect = (float)dw / dh;
+        int dig = -1;
+        if (aspect <= 0.48f) {
+            int stem = 0, tot = 0;
+            for (int y = sp.y0 + 3; y <= sp.y1 - 3; ++y)
+                for (int x = sp.x0 + dw / 2; x <= sp.x1; ++x) { tot++; if (isSpeedFg(x, y)) stem++; }
+            dig = (tot > 0 && stem * 100 / tot >= 52) ? 1 : -1;
+        } else if (aspect <= 0.92f) {
+            float g[7][5] = {};
+            for (int gy = 0; gy < 7; ++gy) {
+                int y0 = sp.y0 + (gy * dh) / 7, y1 = sp.y0 + ((gy + 1) * dh - 1) / 7;
+                for (int gx = 0; gx < 5; ++gx) {
+                    int x0 = sp.x0 + (gx * dw) / 5, x1 = sp.x0 + ((gx + 1) * dw - 1) / 5;
+                    int hits = 0, cnt = 0;
+                    for (int y = y0; y <= y1; ++y)
+                        for (int x = x0; x <= x1; ++x) { cnt++; if (isSpeedFg(x, y)) hits++; }
+                    g[gy][gx] = cnt > 0 ? (float)hits / cnt : 0.0f;
+                }
+            }
+            float bestErr = 999.0f;
+            for (int d = 0; d <= 9; ++d) {
+                if (d == 1) continue;
+                float err = 0.0f;
+                for (int gy = 0; gy < 7; ++gy)
+                    for (int gx = 0; gx < 5; ++gx) { float df = g[gy][gx] - kTemplates[d][gy][gx]; err += df * df; }
+                if (d == 3) {
+                    float e2 = 0.0f;
+                    for (int gy = 0; gy < 7; ++gy)
+                        for (int gx = 0; gx < 5; ++gx) { float df = g[gy][gx] - kAlt3[gy][gx]; e2 += df * df; }
+                    err = std::min(err, e2);
+                }
+                if (err < bestErr) { bestErr = err; dig = d; }
+            }
+            if (bestErr > 11.0f) dig = -1;
+            else {
+                if (dig == 5 || dig == 6) dig = (std::max(g[4][0], g[4][1] * 0.85f) >= 0.42f) ? 6 : 5;
+                if (dig == 0 || dig == 8) dig = (g[3][2] >= 0.35f) ? 8 : 0;
+            }
+        }
+        if (dig < 0) return -1;
+        val = val * 10 + dig;
+    }
+    return (val >= 0 && val <= 240) ? val : -1;
+}
+
+// Read Amap's top-left turn-card maneuver distance (`299米`, `87米`, `18米`, `5米`, `0米`, `1.2公里`) in meters!
+// Verified across day & night captures:
+//   - Big maneuver arrow icon sits at `x ~ 200..285` (`h ~ 77px`),
+//   - Bold sans-serif distance digits sit at `x ~ 305..520, y ~ 62..108 + yShift` (`dh = 36..44px`, `dw = 18..36px`),
+//   - Decimal dot `.` in `1.2公里` has `dh = 8..15px, dw = 8..15px` near baseline (`y0 >= yBase - 14`),
+//   - Unit character `米` (`1` char, `w ~ 45..52, h ~ 46..52`) vs `公里` (`2` chars, each `w ~ 44..52, h ~ 46..52`).
+int readTurnCardDistanceMeters(const uint8_t* rgba, int w, int h, SceneMode mode, bool navTopButtonsOpen) {
+    if (mode != SceneMode::AmapNavigating) return -1;
+    int yShift = navTopButtonsOpen ? 124 : 0;
+    int yScan0 = 42 + yShift;
+    int yScan1 = std::min(h - 2, 114 + yShift);
+    if (yScan1 <= yScan0 + 30) return -1;
+
+    int bgLum = lumOf(getPx(rgba, w, 640, 38 + yShift));
+    auto isFg = [&](int x, int y) -> bool {
+        Pixel p = getPx(rgba, w, x, y);
+        return (lumOf(p) - bgLum >= 105) && std::min({p.r, p.g, p.b}) >= 130;
+    };
+
+    int xStart = 296, xEnd = 680;
+    int spanW = xEnd - xStart + 1;
+    std::vector<int> colCnt(spanW, 0);
+    for (int x = xStart; x <= xEnd; ++x) {
+        int c = 0;
+        for (int y = yScan0; y <= yScan1; ++y) {
+            if (isFg(x, y)) c++;
+        }
+        colCnt[x - xStart] = c;
+    }
+
+    struct Blob { int x0, x1, y0, y1; };
+    std::vector<Blob> blobs;
+    int st = -1;
+    for (int i = 0; i <= spanW; ++i) {
+        bool on = (i < spanW && colCnt[i] >= 2);
+        if (on && st < 0) st = i;
+        else if (!on && st >= 0) {
+            int bx0 = xStart + st, bx1 = xStart + i - 1;
+            int by0 = yScan1, by1 = yScan0;
+            for (int y = yScan0; y <= yScan1; ++y) {
+                for (int x = bx0; x <= bx1; ++x) {
+                    if (isFg(x, y)) {
+                        if (y < by0) by0 = y;
+                        if (y > by1) by1 = y;
+                    }
+                }
+            }
+            if (by1 >= by0) {
+                int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+                // Split `'7.'` kerning pair (`7.7公里`, `37.7公里`, `47.8公里` in `s104112`), where `'7'` (`w ~ 28..30px`) overhangs above
+                // the baseline dot `.` (`w ~ 8..10px, y0 >= by1 - 12`) with zero upper-right strokes at `x >= bx1 - 9, y <= by1 - 14`!
+                if (bw >= 36 && bw <= 43 && bh >= 34 && bh <= 43) {
+                    int upperRightInk = 0, lowerRightDot = 0;
+                    for (int y = by0; y <= by1 - 13; ++y)
+                        for (int x = bx1 - 8; x <= bx1; ++x) if (isFg(x, y)) upperRightInk++;
+                    for (int y = by1 - 11; y <= by1; ++y)
+                        for (int x = bx1 - 9; x <= bx1; ++x) if (isFg(x, y)) lowerRightDot++;
+                    if (upperRightInk == 0 && lowerRightDot >= 12) {
+                        int splitX = bx1 - 10;
+                        while (splitX > bx0 + 18) {
+                            bool anyUpper = false;
+                            for (int y = by0; y <= by1 - 12; ++y) if (isFg(splitX, y)) { anyUpper = true; break; }
+                            if (anyUpper) break;
+                            splitX--;
+                        }
+                        int dotX0 = splitX + 1;
+                        while (dotX0 < bx1 && colCnt[dotX0 - xStart] == 0) dotX0++;
+                        int dBy0 = by1, dBy1 = by0;
+                        for (int y = by1 - 13; y <= by1; ++y)
+                            for (int x = dotX0; x <= bx1; ++x)
+                                if (isFg(x, y)) { dBy0 = std::min(dBy0, y); dBy1 = std::max(dBy1, y); }
+                        blobs.push_back({bx0, splitX, by0, by1});
+                        if (dBy1 >= dBy0) blobs.push_back({dotX0, bx1, dBy0, dBy1});
+                        st = -1;
+                        continue;
+                    }
+                }
+                blobs.push_back({bx0, bx1, by0, by1});
+            }
+            st = -1;
+        }
+    }
+    if (blobs.size() < 2) return -1;
+
+    static constexpr uint8_t kTemplates[10][7][5] = {
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,0,0,0,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{0,0,1,1,0},{0,1,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0},{0,0,1,1,0}},
+        {{0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0},{1,1,0,0,0},{1,1,1,1,1}},
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        {{0,0,0,1,1},{0,0,1,1,1},{0,1,0,1,1},{1,0,0,1,1},{1,1,1,1,1},{0,0,0,1,1},{0,0,0,1,1}},
+        {{1,1,1,1,1},{1,1,0,0,0},{1,1,1,1,0},{0,0,0,1,1},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}},
+        {{0,1,1,1,0},{1,1,0,0,0},{1,1,1,1,0},{1,1,0,1,1},{1,0,0,0,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{1,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,1,0,0},{0,1,1,0,0},{0,1,1,0,0},{0,1,0,0,0}},
+        {{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0},{1,1,0,1,1},{1,1,0,1,1},{0,1,1,1,0}},
+        {{0,1,1,1,0},{1,1,0,1,1},{1,0,0,1,1},{0,1,1,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,1,1,0,0}},
+    };
+    static constexpr uint8_t kAlt3[7][5] = {
+        {0,1,1,1,0},{1,0,0,1,1},{0,0,0,1,1},{0,0,1,1,0},{0,0,0,1,1},{1,0,0,1,1},{0,1,1,1,0}
+    };
+
+    auto decodeSansDigit = [&](const Blob& b) -> int {
+        int dw = b.x1 - b.x0 + 1, dh = b.y1 - b.y0 + 1;
+        if (dh < 33 || dh > 44 || dw < 14 || dw > 43) return -1;
+        float aspect = (float)dw / dh;
+        if (aspect <= 0.60f) {
+            int stem = 0, tot = 0;
+            for (int y = b.y0 + 3; y <= b.y1 - 3; ++y)
+                for (int x = b.x0 + dw / 2; x <= b.x1; ++x) { tot++; if (isFg(x, y)) stem++; }
+            return (tot > 0 && stem * 100 / tot >= 50) ? 1 : -1;
+        }
+        if (aspect > 1.12f) return -1;
+        float g[7][5] = {};
+        for (int gy = 0; gy < 7; ++gy) {
+            int y0 = b.y0 + (gy * dh) / 7, y1 = b.y0 + ((gy + 1) * dh - 1) / 7;
+            for (int gx = 0; gx < 5; ++gx) {
+                int x0 = b.x0 + (gx * dw) / 5, x1 = b.x0 + ((gx + 1) * dw - 1) / 5;
+                int hits = 0, cnt = 0;
+                for (int y = y0; y <= y1; ++y)
+                    for (int x = x0; x <= x1; ++x) { cnt++; if (isFg(x, y)) hits++; }
+                g[gy][gx] = cnt > 0 ? (float)hits / cnt : 0.0f;
+            }
+        }
+        int bestDig = -1;
+        float bestErr = 999.0f;
+        for (int d = 0; d <= 9; ++d) {
+            if (d == 1) continue;
+            float err = 0.0f;
+            for (int gy = 0; gy < 7; ++gy)
+                for (int gx = 0; gx < 5; ++gx) { float df = g[gy][gx] - kTemplates[d][gy][gx]; err += df * df; }
+            if (d == 3) {
+                float e2 = 0.0f;
+                for (int gy = 0; gy < 7; ++gy)
+                    for (int gx = 0; gx < 5; ++gx) { float df = g[gy][gx] - kAlt3[gy][gx]; e2 += df * df; }
+                err = std::min(err, e2);
+            }
+            if (err < bestErr) { bestErr = err; bestDig = d; }
+        }
+        if (bestErr > 11.5f) return -1;
+        if (bestDig == 5 || bestDig == 6) bestDig = (std::max(g[4][0], g[4][1] * 0.85f) >= 0.42f) ? 6 : 5;
+        if (bestDig == 0 || bestDig == 8) bestDig = (g[3][2] >= 0.35f) ? 8 : 0;
+        // Disambiguate bold sans-serif `6`, `8`, `9` cleanly using upper-right (`g[2][4]`) and lower-left (`g[4][0]`) open gaps:
+        //   - `6` has open upper-right (`g[2][4] < 0.28`, `g[4][0] >= 0.65`)
+        //   - `9` has open lower-left (`g[4][0] < 0.35`, `g[2][4] >= 0.65`)
+        //   - `8` has BOTH loops closed (`g[2][4] >= 0.38 && g[4][0] >= 0.55`) and indented waist (`g[3][0] < 0.55 && g[3][4] < 0.55`)
+        if (bestDig == 6 || bestDig == 8 || bestDig == 9) {
+            if (g[2][4] < 0.30f && g[4][0] >= 0.55f) bestDig = 6;
+            else if (g[4][0] < 0.35f && g[2][4] >= 0.55f) bestDig = 9;
+            else if (g[2][4] >= 0.38f && g[4][0] >= 0.55f) bestDig = 8;
+        }
+        return bestDig;
+    };
+
+    int intVal = 0;
+    int fracVal = 0;
+    int fracDigits = 0;
+    bool seenDot = false;
+    int digitsRead = 0;
+    size_t unitStartIdx = blobs.size();
+
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const auto& b = blobs[i];
+        int bw = b.x1 - b.x0 + 1;
+        int bh = b.y1 - b.y0 + 1;
+        // Skip stray left-arrow tip if `x0 < 306` and `bh > 45`
+        if (i == 0 && b.x0 < 306 && bh >= 46) continue;
+
+        // Decimal point `.` (`w = 7..16, h = 7..16`, near bottom baseline `y0 >= 88 + yShift`)
+        if (!seenDot && digitsRead >= 1 && bw >= 6 && bw <= 17 && bh >= 6 && bh <= 17 && b.y0 >= 86 + yShift) {
+            seenDot = true;
+            continue;
+        }
+
+        // Unit character `米` or `公` (`bh >= 44 && bw >= 42`, noticeably taller & wider than `38..40px` digits including `41px`-wide `'7'`!)
+        if (digitsRead >= 1 && ((bh >= 44 && bw >= 42) || bw >= 44 || bh >= 45)) {
+            unitStartIdx = i;
+            break;
+        }
+
+        int d = decodeSansDigit(b);
+        if (d < 0) return -1;
+        if (!seenDot) {
+            intVal = intVal * 10 + d;
+        } else {
+            fracVal = fracVal * 10 + d;
+            fracDigits++;
+        }
+        digitsRead++;
+        if (digitsRead > 4) return -1;
+    }
+
+    if (digitsRead == 0 || unitStartIdx >= blobs.size()) return -1;
+
+    // Count unit CJK characters immediately following digits (`米` = 1 char, `公里` = 2 chars)
+    int unitChars = 0;
+    int prevX1 = blobs[unitStartIdx].x0;
+    for (size_t i = unitStartIdx; i < blobs.size(); ++i) {
+        const auto& u = blobs[i];
+        int uw = u.x1 - u.x0 + 1, uh = u.y1 - u.y0 + 1;
+        if (u.x0 - prevX1 > 22) break;
+        if (uh >= 42 && uw >= 32 && uw <= 58) {
+            unitChars++;
+            prevX1 = u.x1;
+        }
+    }
+    if (unitChars <= 0) return -1;
+
+    bool isKm = seenDot || (unitChars >= 2);
+    if (isKm) {
+        double km = (double)intVal;
+        double scale = 1.0;
+        for (int k = 0; k < fracDigits; ++k) scale *= 10.0;
+        if (fracDigits > 0) km += (double)fracVal / scale;
+        int meters = (int)std::round(km * 1000.0);
+        return (meters >= 100 && meters <= 999000) ? meters : -1;
+    }
+    return (intVal >= 0 && intVal <= 2999) ? intVal : -1;
+}
+
+} // namespace
+
+FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, int height, bool skipVisualSpeed) const {
+    auto t0 = std::chrono::steady_clock::now();
+    FramePerception res;
+    if (!rgba || width <= 0 || height <= 0) return res;
+
+    bool navTopButtonsOpen = false;
+    int turnCardBottomY = 0;
+    res.mode = detectScene(rgba, width, height, navTopButtonsOpen, turnCardBottomY);
+
+    if (res.mode == SceneMode::AmapNavigating || res.mode == SceneMode::AmapCruise) {
+        // Run `detectSpeedLimitAlerts` FIRST so fixed UI state (`res.intervalSpeed.active` at `x=848..960, y=170..366`
+        // and `res.roadLimitKmh` in bottom road bar `y >= 634`) is already known before `detectTrafficLights` runs!
+        detectSpeedLimitAlerts(rgba, width, height, res.mode, turnCardBottomY, res.speedLimit, res.intervalSpeed, res.roadLimitKmh);
+        detectTrafficLights(rgba, width, height, res.mode, turnCardBottomY, res.intervalSpeed.active, res.lights, res.lightGroups);
+        // =========================================================================
+        // DETERMINISTIC 4-STAGE PER-FRAME PIPELINE FOR AMAP CARPLAY:
+        //   Stage 1: Scene & Shift (`detectScene` above)
+        //   Stage 2: Map-Zone Detections (`detectTrafficLights` + `detectSpeedLimitAlerts`, excluding top-left card!)
+        //   Stage 3: Top-Left Card Compartment Geometry (`navCardTopY`, `turnCardTransitioning`, `navHeaderBottomY`, `navLaneTopY`, `navCardBottomY`)
+        //   Stage 4: Sub-Compartment Extraction (Distance OCR + Multi-Lane Tray OR Junction Detail Map)
+        // =========================================================================
+        if (res.mode == SceneMode::AmapNavigating) {
+            int yShift = navTopButtonsOpen ? 124 : 0;
+            res.navCardTopY = 20 + yShift;
+
+            // Stage 3A: Carousel Slide-Transition Gate on CLEAN TOP BORDER PADDING (`y = 32 + yShift` and `36 + yShift`).
+            // Why top border padding instead of `y = 164`?
+            //   - NO maneuver arrow, split-fork grey branch, or Chinese road character ever reaches `y = 32..36 + yShift`!
+            //   - Every settled card spans `x = 171..795` (`width >= 615px`, `gap < 10`) on this pure background row!
+            //   - Every horizontal carousel slide (`f0502, f0602, f1866, s012525 f100, s082838 f211/f430, s094036 f188`)
+            //     breaks the top border with a visible map/gutter gap (`bestW < 608` or `bestS > 180` or `bestE < 785`)!
+            int yPad1 = 32 + yShift;
+            int yPad2 = 36 + yShift;
+            int refCardR = 29, refCardG = 39, refCardB = 55;
+            bool foundRef = false;
+            for (int cx : {640, 460, 740}) {
+                Pixel pr = getPx(rgba, width, cx, yPad1);
+                if (isDarkNavyCard(pr) && pr.r <= 40) {
+                    refCardR = pr.r; refCardG = pr.g; refCardB = pr.b;
+                    foundRef = true;
+                    break;
+                }
+            }
+            int bestS = -1, bestE = -1;
+            if (foundRef) {
+                auto isPadOrTip = [&](Pixel q) {
+                    if (isDarkNavyCard(q) &&
+                        std::abs((int)q.r - refCardR) <= 13 &&
+                        std::abs((int)q.g - refCardG) <= 13 &&
+                        std::abs((int)q.b - refCardB) <= 15) {
+                        return true;
+                    }
+                    // Allow pure white maneuver-arrow tip (`lum >= 180, max-min <= 18` at `x ~ 248..264` on compact Junction Detail headers `s094106 f041`),
+                    // which NEVER matches daytime sky (`B - R >= 22`) or night map (`lum = 35..85`)!
+                    int sat = std::max({q.r, q.g, q.b}) - std::min({q.r, q.g, q.b});
+                    return lumOf(q) >= 180 && sat <= 18;
+                };
+                int curS = -1, curLast = -1, gap = 0;
+                for (int x = 165; x <= 808; ++x) {
+                    bool ok = (x <= 796) &&
+                              isPadOrTip(getPx(rgba, width, x, yPad1)) &&
+                              isPadOrTip(getPx(rgba, width, x, yPad2));
+                    if (ok) {
+                        if (curS < 0) curS = x;
+                        curLast = x;
+                        gap = 0;
+                    } else if (curS >= 0) {
+                        if (++gap >= 8 || x > 796) {
+                            if (curLast - curS > bestE - bestS) { bestS = curS; bestE = curLast; }
+                            curS = -1;
+                            gap = 0;
+                        }
+                    }
+                }
+            }
+            res.turnCardTransitioning = (!foundRef || bestS < 0 || bestS > 178 || bestE < 786 || (bestE - bestS) < 610);
+
+            // Stage 3B: Exact Vertical Compartment Segmentation along clean side gutters (`x = 182` and `x = 780`, where text/lanes never touch!).
+            // Discovered 4 deterministic vertical card structures across all 17,600+ real frames:
+            //   1) 1-line header only:           `navHeaderBottomY ~ 216`, `navLaneTopY = 0`,    `navCardBottomY ~ 216`
+            //   2) 1-line header + lane tray:    `navHeaderBottomY ~ 220`, `navLaneTopY ~ 226`,  `navCardBottomY ~ 304`
+            //   3) 2-line wrapped header only:   `navHeaderBottomY ~ 262`, `navLaneTopY = 0`,    `navCardBottomY ~ 262` (`f2756`)
+            //   4) 2-line header + lane tray:    `navHeaderBottomY ~ 268`, `navLaneTopY ~ 276`,  `navCardBottomY ~ 352` (`f2664`)
+            //   5) Compact header + Junction:    `navHeaderBottomY ~ 184`, `navLaneTopY = 0`,    `navCardBottomY ~ 184` (`s094106 f041`)
+            int headerRefLum = lumOf(Pixel{(uint8_t)refCardR, (uint8_t)refCardG, (uint8_t)refCardB, 255});
+            int exactBotY = std::max(182 + yShift, turnCardBottomY);
+            if (!res.turnCardTransitioning) {
+                int lastBothNavyY = 176 + yShift;
+                int dividerY = 0;
+                for (int y = 176 + yShift; y <= std::min(height - 4, 360 + yShift); y += 2) {
+                    Pixel pL = getPx(rgba, width, 182, y);
+                    Pixel pR = getPx(rgba, width, 780, y);
+                    int lL = lumOf(pL), lR = lumOf(pR);
+                    // Detect 1..2px horizontal compartment divider line (`y ~ 220..226` for 1-line or `y ~ 270..278` for 2-line,
+                    // which in full-range night is ultra-dark `(0,2,8)` OR bright grey `(66,72,78)` in `f2664`, and in daytime is `(33..36,42,58)`):
+                    if (y >= 216 + yShift && y <= 284 + yShift) {
+                        Pixel pLBelow = getPx(rgba, width, 182, std::min(height - 2, y + 12));
+                        Pixel pRBelow = getPx(rgba, width, 780, std::min(height - 2, y + 12));
+                        bool belowIsDarkerTray = isDarkNavyCard(pLBelow) && isDarkNavyCard(pRBelow) &&
+                                                 lumOf(pLBelow) <= headerRefLum + 1 && lumOf(pRBelow) <= headerRefLum + 1 &&
+                                                 (lumOf(pLBelow) < headerRefLum || std::abs(lL - lumOf(pLBelow)) >= 2);
+                        bool isDivRow = (std::abs(lL - lR) <= 6) &&
+                                        ((lL <= std::max(3, headerRefLum - 2)) || (lL >= headerRefLum + 4 && lL <= 95));
+                        if (isDivRow && belowIsDarkerTray && dividerY == 0) {
+                            dividerY = y;
+                        }
+                        if (isDivRow && belowIsDarkerTray) {
+                            lastBothNavyY = y;
+                            continue;
+                        }
+                    }
+                    bool okL = isDarkNavyCard(pL) && pL.r <= 44 && lL <= headerRefLum + 4;
+                    bool okR = isDarkNavyCard(pR) && pR.r <= 44 && lR <= headerRefLum + 4;
+                    if (okL && okR) {
+                        lastBothNavyY = y;
+                    } else if (y >= 180 + yShift) {
+                        // Confirm next row is also outside dark card before stopping
+                        Pixel pL2 = getPx(rgba, width, 182, std::min(height - 2, y + 4));
+                        Pixel pR2 = getPx(rgba, width, 780, std::min(height - 2, y + 4));
+                        if (!(isDarkNavyCard(pL2) && isDarkNavyCard(pR2) && lumOf(pL2) <= headerRefLum + 3 && lumOf(pR2) <= headerRefLum + 3)) {
+                            break;
+                        }
+                    }
+                }
+                exactBotY = lastBothNavyY;
+                res.navCardBottomY = exactBotY;
+
+                // Determine whether bottom `~78px` is a dedicated multi-lane tray compartment:
+                if (exactBotY >= 286 + yShift) {
+                    int candLaneTop = (dividerY >= 216 + yShift && exactBotY - dividerY >= 64 && exactBotY - dividerY <= 92)
+                                      ? (dividerY + 2)
+                                      : (exactBotY - 78);
+                    Pixel trayL = getPx(rgba, width, 200, std::min(height - 2, candLaneTop + 26));
+                    Pixel trayR = getPx(rgba, width, 760, std::min(height - 2, candLaneTop + 26));
+                    if (isDarkNavyCard(trayL) && isDarkNavyCard(trayR) &&
+                        lumOf(trayL) <= headerRefLum + 1 && lumOf(trayR) <= headerRefLum + 1) {
+                        res.cardHasLaneCompartment = true;
+                        res.navLaneTopY = candLaneTop;
+                        res.navHeaderBottomY = candLaneTop - 4;
+                    }
+                }
+                if (!res.cardHasLaneCompartment) {
+                    res.navLaneTopY = 0;
+                    res.navHeaderBottomY = exactBotY;
+                }
+            } else {
+                res.navCardBottomY = turnCardBottomY;
+                res.cardHasLaneCompartment = (turnCardBottomY >= 282 + yShift);
+                res.navHeaderBottomY = res.cardHasLaneCompartment ? (turnCardBottomY - 82) : turnCardBottomY;
+            }
+
+            // Always detect Amap's fixed `(904, 96)` overspeed red ball (< 2 us), even when `skipVisualSpeed == true`!
+            res.speedBallOverspeed = detectAmapSpeedometerBallOverspeed(rgba, width, height, res.mode);
+            if (!skipVisualSpeed) {
+                res.visualSpeedKmh = readAmapNavSpeedometerBall(rgba, width, height, res.mode, navTopButtonsOpen);
+            }
+            if (!res.turnCardTransitioning) {
+                res.turnDistanceMeters = readTurnCardDistanceMeters(rgba, width, height, res.mode, navTopButtonsOpen);
+                // If `"正在加载..."` route-recalc card is shown (`navTopButtonsOpen && turnDistanceMeters < 0 && visualSpeedKmh < 0 && lights.empty()`),
+                // classify cleanly as `AmapIdleOrOverview` (`s082838 f059`, `s094106 f036`)!
+                if (navTopButtonsOpen && res.turnDistanceMeters < 0 && res.visualSpeedKmh < 0 && res.lights.empty()) {
+                    res.mode = SceneMode::AmapIdleOrOverview;
+                    return res;
+                }
+                if (res.cardHasLaneCompartment && res.navLaneTopY > 0) {
+                    extractTurnCardLaneBar(rgba, width, height, res.mode, res.navLaneTopY, res.navCardBottomY, res.laneBar);
+                }
+                if (!res.laneBar.active) {
+                    extractJunctionDetailCard(rgba, width, height, res.mode, navTopButtonsOpen, res.junctionDetail);
+                }
+            } else if (navTopButtonsOpen) {
+                int dTest = readTurnCardDistanceMeters(rgba, width, height, res.mode, navTopButtonsOpen);
+                if (dTest >= 0) {
+                    res.turnDistanceMeters = dTest;
+                    extractJunctionDetailCard(rgba, width, height, res.mode, navTopButtonsOpen, res.junctionDetail);
+                } else if (res.visualSpeedKmh < 0 && res.lights.empty()) {
+                    res.mode = SceneMode::AmapIdleOrOverview;
+                    return res;
+                }
+            }
+        }
+    }
+
+    auto t1 = std::chrono::steady_clock::now();
+    res.elapsedMicros = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    return res;
+}
+
+} // namespace amap_hud

@@ -1,0 +1,123 @@
+#pragma once
+// Portable zero-dependency C++17 Amap CarPlay 1920x720 Vision Engine
+// Designed for BMW MGU (Intel Atom A3960 x86_64) & macOS Apple Silicon development bench.
+// Single-frame runtime target: < 0.3 ms on Apple Silicon (< 2.5 ms on Atom).
+
+#include <cstdint>
+#include <vector>
+
+namespace amap_hud {
+
+enum class SceneMode : uint8_t {
+    NotAmap = 0,       // BMW menu, 360 camera, CarPlay home/music -> skip everything!
+    AmapIdleOrOverview,// Amap idle home or route overview ("继续导航") -> hide floating HUD alerts
+    AmapCruise,        // Amap active cruise mode ("退出巡航")
+    AmapNavigating,    // Amap active route guidance (dark top-left turn card)
+};
+
+enum class LightColor : uint8_t {
+    None = 0,
+    Red = 1,
+    Yellow = 2,
+    Green = 3,
+};
+
+enum class ArrowDir : uint8_t {
+    Straight = 0, // Up arrow (`↑`)
+    Left = 1,     // Left arrow (`←`)
+    Right = 2,    // Right arrow (`→`)
+    UTurn = 3,    // U-Turn arrow (`↩`)
+    Circle = 4,   // Full-phase round light / standalone circular countdown bubble (`🔴 23`, `(62)`, `(13)`)
+};
+
+struct TrafficLightPhase {
+    LightColor color = LightColor::None;
+    ArrowDir dir = ArrowDir::Straight;
+    int seconds = -1; // 0..199 (-1 if bulb-only with no readable countdown)
+    int cx = 0;       // Center X on 1920x720 frame
+    int cy = 0;       // Center Y on 1920x720 frame
+    bool hasArrowCapsule = false;
+    bool coasting = false;    // True when occluded and coasting via 1Hz dead-reckoning
+    float dirConfidence = 1.0f; // 0.0..1.0 arrow template confidence (1.0 = crisp unoccluded arrow)
+};
+
+struct SpeedLimitAlert {
+    bool active = false;
+    int limitKmh = 0;       // e.g. 40, 50, 60, 80, 100, 120
+    int distanceMeters = -1;// e.g. 385, 175 (-1 if interval zone endpoint or road limit only)
+    bool isIntervalZone = false;
+    int cx = 0, cy = 0;
+};
+
+// Continuous vertical Interval Average-Speed Capsule (`区间车速` + `剩余公里/剩余米`) rendered directly below `(904, 96)` speedometer ball!
+// Kept as an independent slot so it NEVER gets shadowed by a point camera (`(120)(压线) 385米`)!
+struct IntervalSpeedStatus {
+    bool active = false;
+    bool isOverspeedRed = false; // True when Amap turns the vertical interval capsule solid crimson (`83 区间车速 / 981 剩余米`)
+    int limitKmh = 0;            // Zone speed limit (`120`, `100`, `80` from road limit / gate)
+    int avgSpeedKmh = -1;        // Real-time interval average speed (`117`, `83` km/h)
+    int remainingMeters = -1;    // Remaining distance in meters (`7800` for `7.8公里`, `981` for `981米`)
+};
+
+struct LaneItem {
+    ArrowDir primary = ArrowDir::Straight;
+    bool active = false; // Highlighted white (recommended) vs dark gray
+};
+
+struct LaneBarResult {
+    bool active = false;
+    std::vector<LaneItem> lanes;
+    // Pre-matted RGBA crop (pure #000000 transparent background for HUD slot 0x323)
+    int cropW = 0;
+    int cropH = 0;
+    std::vector<uint8_t> hudRgba;
+};
+
+// Reserved slot for future enlarged intersection / junction detail view (高德路口放大详细图)
+struct JunctionDetailResult {
+    bool active = false;
+    int cropW = 0;
+    int cropH = 0;
+    std::vector<uint8_t> hudRgba;
+};
+
+struct IntersectionLightGroup {
+    int anchorX = 0;       // Road-surface pole X (or capsule center X if no pole line matched)
+    int anchorY = 0;       // Road-surface pole Y (larger Y = closer to our car on 3D perspective road!)
+    int avgCy = 0;         // Floating callout vertical center Y on 1920x720 frame
+    int pillMidX = 0;      // Floating callout horizontal center X on 1920x720 frame
+    int routeDistX = 0;    // Horizontal distance from active 3D green navigation route (`0` if Cruise/unknown)
+    bool matchedPole = false;
+    bool isArrowCapsule = false;
+    std::vector<TrafficLightPhase> phases; // Left-to-right phases for this specific intersection
+};
+
+struct FramePerception {
+    SceneMode mode = SceneMode::NotAmap;
+    std::vector<TrafficLightPhase> lights;           // Primary nearest intersection lights (backward-compatible)
+    std::vector<IntersectionLightGroup> lightGroups; // ALL valid candidate intersections sorted nearest-first for spatial-temporal tracking!
+    SpeedLimitAlert speedLimit;
+    IntervalSpeedStatus intervalSpeed;     // Continuous vertical `区间测速` capsule (`117 km/h · 7.8 km`), coexists with point `speedLimit`!
+    int roadLimitKmh = 0;                  // Bottom road-name pill static speed limit (e.g. "(80) 主干快速路"), 0 if none
+    int visualSpeedKmh = -1;               // Amap speedometer ball reading (0..240 km/h) when visible, -1 if unavailable
+    bool speedBallOverspeed = false;       // True when Amap's fixed `(904, 96)` speedometer ball turns crimson-red on road/camera overspeed!
+    int turnDistanceMeters = -1;           // Top-left turn-card distance to next maneuver in meters (`0..29999`, `-1` if transitioning/unavailable)
+    bool turnCardTransitioning = false;    // True when Amap turn card is mid-slide / mid-animation (freeze previous settled card + lanes!)
+    bool cardHasLaneCompartment = false;   // True when turn card height includes bottom multi-lane row (`turnCardBottomY >= 268 + yShift`)
+    int navCardTopY = 0;                   // Exact top Y of top-left turn card (`20` normal, `144` when top buttons open)
+    int navHeaderBottomY = 0;              // Exact bottom Y of turn header BEFORE lane divider / junction seam (`~208` 1-line, `~260` 2-line)
+    int navLaneTopY = 0;                   // Exact top Y of lane compartment (`0` when no lane compartment)
+    int navCardBottomY = 0;                // Exact bottom Y of entire turn card (`~208..358` or `~440` when shifted)
+    LaneBarResult laneBar;
+    JunctionDetailResult junctionDetail;
+    double elapsedMicros = 0.0;
+};
+
+class AmapVisionDetector {
+public:
+    // Analyze a 1920x720 4-byte-per-pixel RGBA frame (stride = width * 4).
+    // Set `skipVisualSpeed` = true when live BMW SOME/IP speed is already connected to save CPU!
+    FramePerception analyzeRGBA(const uint8_t* rgba, int width, int height, bool skipVisualSpeed = false) const;
+};
+
+} // namespace amap_hud

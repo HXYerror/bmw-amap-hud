@@ -1,0 +1,25 @@
+[Unit]
+Description=Xu Amap CarPlay HUD Enhancer (Traffic Lights, Speed Limit & Lane Card)
+RequiresMountsFor=/var/opt
+Wants=cluster-render.socket
+After=local-fs.target winston.service cluster-render.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+SupplementaryGroups=mgu_wayland tm_oap_app video
+Slice=standard.slice
+Nice=10
+MemoryAccounting=true
+MemoryLimit=256M
+TasksMax=32
+LimitCORE=1
+ExecStartPre=-/bin/mkdir -p /var/opt/xu-amap-hud/state /dev/shm/xu-amap-hud
+ExecStart=/var/opt/xu-amap-hud/current/xu-amap-hud-daemon
+Restart=on-failure
+RestartPreventExitStatus=99
+RestartSec=4
+
+[Install]
+WantedBy=multi-user.target

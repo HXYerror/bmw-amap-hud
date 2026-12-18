@@ -1,0 +1,1324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BMW iDrive 7 Amap HUD 增强预览台 (v0.6.6 分片卡片架构 · 独立区间测速 + 车速上方标红 + 400m内闪烁)</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131924;
+    --border: #232e42;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --red: #ef4444;
+    --amber: #f59e0b;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 18px 24px;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  header h1 { font-size: 18px; font-weight: 600; letter-spacing: 0.3px; }
+  .stats-pill {
+    display: flex; gap: 16px; font-size: 13px; color: var(--muted);
+    background: var(--panel); padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border);
+  }
+  .stats-pill b { color: var(--text); }
+  .grid {
+    display: grid;
+    grid-template-columns: 1.28fr 1fr;
+    gap: 18px;
+    align-items: start;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  .card-title {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; color: var(--muted); margin-bottom: 10px;
+  }
+  .badge {
+    padding: 2px 10px; border-radius: 99px; font-size: 12px; font-weight: 600;
+  }
+  .mode-0 { background: #334155; color: #cbd5e1; }
+  .mode-1 { background: #475569; color: #e2e8f0; }
+  .mode-2 { background: rgba(56,189,248,0.18); color: #38bdf8; border: 1px solid rgba(56,189,248,0.4); }
+  .mode-3 { background: rgba(34,197,94,0.18); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+  .viewport-wrap {
+    position: relative; width: 100%; background: #05070a; border-radius: 8px; overflow: hidden;
+    border: 1px solid #1e293b;
+  }
+  #carplayImg { width: 100%; display: block; aspect-ratio: 1920 / 720; object-fit: contain; }
+  #hudCanvas { width: 100%; display: block; aspect-ratio: 800 / 480; background: #05070b; }
+  .controls {
+    margin-top: 16px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 14px 18px;
+  }
+  .timeline-row { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+  button {
+    background: #1e293b; color: var(--text); border: 1px solid #334155;
+    padding: 6px 13px; border-radius: 7px; font-size: 13px; cursor: pointer;
+    transition: all 0.12s;
+  }
+  button:hover { background: #283548; border-color: var(--accent); }
+  button.primary { background: #0284c7; border-color: #38bdf8; font-weight: 600; }
+  input[type=range] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .presets button { font-size: 12px; padding: 4px 10px; }
+  .toggles { display: flex; gap: 18px; align-items: center; font-size: 13px; color: var(--muted); flex-wrap: wrap; }
+  .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>BMW G22 iDrive 7 · 高德 CarPlay HUD 增强预览台 (v0.6.8 · 固定槽位防误报 + 独立区间测速 + 车速红条警示)</h1>
+  <div class="stats-pill">
+    <span>行程切换:
+      <select id="selSession" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:6px;padding:2px 8px;font-weight:600;">
+        <option value="s9" selected>🔥 长途高速+城区样本 S9 (6,886 帧 · 区间测速+多人被拍+双环+红球)</option>
+        <option value="s8">实测样本 S8 早高峰 (1,054 帧 · 白天透明卡+红底抓拍)</option>
+        <option value="s7">实测样本 S7 晚间 (1,100 帧 · 跨河桥面蓝光+夜间4车道)</option>
+        <option value="s5">实测样本 S5 晚间1 (1,449 帧 · 2D路口放大图+远近双灯)</option>
+        <option value="s6">实测样本 S6 晚间2巡航 (511 帧 · 双相位巡航)</option>
+        <option value="s4">实测样本 S4 早间 (777 帧 · 等红灯+多车道)</option>
+        <option value="s3">夜间样本 S3 (1,936 帧)</option>
+        <option value="s2">高速样本 S2 (1,248 帧)</option>
+        <option value="s1">城区样本 S1 (1,423 帧)</option>
+      </select>
+    </span>
+    <span>单帧视觉耗时 P50: <b>0.43 ms</b></span>
+    <span>当前帧耗时: <b id="statUs">-</b></span>
+  </div>
+</header>
+
+<div class="grid">
+  <div class="card">
+    <div class="card-title">
+      <span>原车中控 CarPlay 实采画面 (1920×720) · <b id="frameName">frame_000600</b></span>
+      <span id="sceneBadge" class="badge mode-3">高德导航中</span>
+    </div>
+    <div class="viewport-wrap">
+      <img id="carplayImg" alt="CarPlay Frame">
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span>前挡风玻璃 HUD 实尺寸画布 (`slot 0x323`, 800×480 · 黑色=光学全透明)</span>
+      <span id="hudSummary" style="color:#cbd5e1;font-weight:500;">-</span>
+    </div>
+    <div class="viewport-wrap" id="hudViewport">
+      <canvas id="hudCanvas" width="800" height="480"></canvas>
+    </div>
+    <div id="ambientSimBar" style="margin-top:10px;padding:7px 12px;border-radius:8px;background:#0a0f18;border:1px solid #1e293b;display:flex;align-items:center;gap:12px;">
+      <span style="font-size:12px;color:#94a3b8;white-space:nowrap;">宝马中控/车门氛围灯带模拟:</span>
+      <div id="ambientLedStrip" style="flex:1;height:6px;border-radius:99px;background:linear-gradient(90deg, #3b82f6, #60a5fa, #3b82f6);box-shadow:0 0 12px rgba(59,130,246,0.65);transition:background 0.35s, box-shadow 0.35s;"></div>
+      <span id="ambientStateLbl" style="font-size:12px;font-weight:600;color:#60a5fa;min-width:148px;text-align:right;">🔵 原车默认氛围色</span>
+    </div>
+  </div>
+</div>
+
+<div class="controls">
+  <div class="timeline-row">
+    <button id="btnPlay" class="primary">▶ 播放 (4x)</button>
+    <button id="btnPrev">◀ 上一帧</button>
+    <button id="btnNext">下一帧 ▶</button>
+    <input type="range" id="scrubber" min="0" max="1422" value="600">
+    <span id="idxLabel" style="font-variant-numeric:tabular-nums;min-width:92px;text-align:right;">600 / 1422</span>
+  </div>
+
+  <div class="toggles">
+    <label><input type="checkbox" id="chkStockRef" checked> 显示原厂 HUD 参考框</label>
+    <label style="color:#fcd34d;"><input type="checkbox" id="chkStockCenter"> 原厂车速底部居中 (仅巡航/无高德转向卡时居中，有转向卡自动让位左下角)</label>
+    <label><input type="checkbox" id="chkTurn" checked> 右侧高德转向+车道卡</label>
+    <label><input type="checkbox" id="chkLight" checked> 红绿灯倒计时</label>
+    <label><input type="checkbox" id="chkCam" checked> 测速/区间限速</label>
+    <label><input type="checkbox" id="chkOverspeed" checked> 摄像头超速红光闪烁(+5%)</label>
+    <label style="color:#fcd34d;"><input type="checkbox" id="chkTach" checked> 档位+发动机转速条</label>
+    <label style="color:#4ade80;"><input type="checkbox" id="chkPedals" checked> 油门/刹车开合柱状条</label>
+    <label style="color:#38bdf8;"><input type="checkbox" id="chkTemps" checked> 右下角机油温度+水温</label>
+    <label style="color:#c084fc;"><input type="checkbox" id="chkAmbient" checked> 测速超速氛围灯变红(断电记忆原色)</label>
+    <label style="color:#fca5a5;">模拟车速:
+      <input type="range" id="simSpeed" min="-1" max="140" value="-1" style="width:88px;accent-color:#ef4444;">
+      <b id="simSpeedLbl" style="min-width:78px;">跟随实采</b>
+    </label>
+    <label>档位:
+      <select id="simGear" style="background:#0f172a;color:#fcd34d;border:1px solid #334155;border-radius:4px;padding:2px 5px;font-weight:600;">
+        <option value="AUTO" selected>自动联动车速</option>
+        <option value="D4">D4</option>
+        <option value="S3">S3 (运动橙)</option>
+        <option value="M2">M2 (手动拨片)</option>
+        <option value="P">P</option>
+        <option value="R">R</option>
+      </select>
+    </label>
+    <label style="color:#e2e8f0;">转速:
+      <input type="range" id="simRpm" min="-1" max="6800" value="-1" style="width:88px;accent-color:#f59e0b;">
+      <b id="simRpmLbl" style="min-width:68px;">自动推导</b>
+    </label>
+    <label style="color:#4ade80;">油门:
+      <input type="range" id="simThr" min="-1" max="100" value="-1" style="width:78px;accent-color:#22c55e;">
+      <b id="simThrLbl" style="min-width:44px;">自动</b>
+    </label>
+    <label style="color:#f87171;">刹车:
+      <input type="range" id="simBrk" min="-1" max="100" value="-1" style="width:78px;accent-color:#ef4444;">
+      <b id="simBrkLbl" style="min-width:44px;">自动</b>
+    </label>
+    <label style="color:#fbbf24;">油温:
+      <input type="range" id="simOil" min="-1" max="135" value="-1" style="width:74px;accent-color:#f59e0b;">
+      <b id="simOilLbl" style="min-width:52px;">自动</b>
+    </label>
+    <label style="color:#38bdf8;">水温:
+      <input type="range" id="simWat" min="-1" max="125" value="-1" style="width:74px;accent-color:#38bdf8;">
+      <b id="simWatLbl" style="min-width:52px;">自动</b>
+    </label>
+    <label>X微调: <input type="number" id="offX" value="0" min="-160" max="160" style="width:50px;background:#0f172a;color:#fff;border:1px solid #334155;padding:2px 5px;border-radius:4px;"></label>
+    <label>Y微调: <input type="number" id="offY" value="0" min="-100" max="100" style="width:50px;background:#0f172a;color:#fff;border:1px solid #334155;padding:2px 5px;border-radius:4px;"></label>
+  </div>
+
+  <div class="presets" id="presetsS9" style="background:rgba(30,41,59,0.55);padding:6px 10px;border-radius:8px;border:1px solid #334155;">
+    <span style="font-size:12px;color:#fb7185;align-self:center;font-weight:700;">🚀 v0.6.6 高速/城区 (104112) 核心新特性秒跳：</span>
+    <button onclick="jumpS('s9', 1556)" style="border-color:#38bdf8;color:#7dd3fc;">🔵 #1556 蓝底区间测速(117|7.8km) + 双环(120)(压线)385m 双并存</button>
+    <button onclick="jumpS('s9', 2664)" style="border-color:#ef4444;color:#fca5a5;">🔥 #2664 红车速球84(上方标红) + 230m(&lt;400m闪烁!) + 双行[出口O]5车道</button>
+    <button onclick="jumpS('s9', 2756)" style="border-color:#f97316;color:#fdba74;">🟥 #2756 红车速球89 + 红底区间测速(83|981m &gt;400m仅标红不闪烁)</button>
+    <button onclick="jumpS('s9', 3140)" style="border-color:#60a5fa;color:#bfdbfe;">🏁 #3140 区间终点(80)自动合并去重 (78|636m)</button>
+    <button onclick="jumpS('s9', 3441)">📸 #3441 红底[多人被拍 240m (80)]</button>
+    <button onclick="jumpS('s9', 4584)">📷 #4584 双环红底[多人被拍 625m (大灯)(100)] (&gt;400m不闪)</button>
+    <button onclick="jumpS('s9', 4026)">🛣️ #4026 绿牌[出口40B] + 双环265m(120) + 6车道</button>
+    <button onclick="jumpS('s9', 215)">📏 #215 0米短路名固定字号不放大</button>
+    <button onclick="jumpS('s5', 41)" style="border-color:#22c55e;color:#86efac;">🗺️ s5#41 2D路口放大图</button>
+  </div>
+
+  <div class="presets" id="presetsS7">
+    <span style="font-size:12px;color:#fcd34d;align-self:center;font-weight:600;">今晚最新行程 (094737) + v0.6.0 零跳变秒跳：</span>
+    <button onclick="jumpS('s7', 182)" style="border-color:#38bdf8;color:#7dd3fc;">✨ #182→#183 修复验证：17s→16s单调递减 + 27km/h精准识别 (彻底根除22s跳变)</button>
+    <button onclick="jumpS('s7', 946)">#946 夜间299米右转 + 4车道底栏完整修复</button>
+    <button onclick="jumpS('s7', 967)">#967 夜间87米逼近路口 + 红直行 + 4车道</button>
+    <button onclick="jumpS('s7', 864)">#864 跨河桥面蓝光毛玻璃Dock稳定识别</button>
+    <button onclick="jumpS('s7', 351)">#351 白天742米主干道 + 绿直行18s + 4车道</button>
+    <button onclick="jumpTrackDemo()" style="border-color:#22c55e;color:#86efac;">🏁 演示 S3运动档 5400rpm + 92%地板油遥测</button>
+    <button onclick="jumpBrakeDemo()" style="border-color:#f87171;color:#fca5a5;">🛑 演示 路口减速 68%重刹红柱 + 降档D3</button>
+    <button onclick="jumpColdStartDemo()" style="border-color:#38bdf8;color:#7dd3fc;">❄️ 演示 冷车热车保护 (油温46°C冰蓝提示)</button>
+  </div>
+
+  <div class="presets" id="presetsS5">
+    <span style="font-size:12px;color:#4ade80;align-self:center;font-weight:600;">今晚行程 (094106 / 102747) 关键帧秒跳：</span>
+    <button onclick="jumpS('s5', 485)">#485 双路口锁近红直84s (抗远绿20s干扰)</button>
+    <button onclick="jumpS('s5', 586)">#586 双路口锁近绿直19s (抗远绿69s干扰)</button>
+    <button onclick="jumpS('s5', 414)">#414 双路口锁近绿直29s (抗侧路红15s干扰)</button>
+    <button onclick="jumpS('s5', 251)">#251 三位数红左转 108s + 4车道</button>
+    <button onclick="jumpS('s5', 1237)">#1237 路口驻车 0km/h 红转绿 37s</button>
+    <button onclick="jumpS('s6', 367)">巡航 #367 双相位[红左1s+绿直46s] (抗远36s干扰)</button>
+  </div>
+  <div class="presets" id="presetsS4">
+    <span style="font-size:12px;color:#38bdf8;align-self:center;font-weight:600;">今早实测行程 (012525) 关键帧秒跳：</span>
+    <button onclick="jumpS('s4', 58)">#58 等红灯驻车 0km/h (红直行 21s + 4车道)</button>
+    <button onclick="jumpS('s4', 25)">#25 绿直行 28s + 3车道 (修复扇形干扰箭头翻转)</button>
+    <button onclick="jumpS('s4', 32)">#32 绿直行 21s + 3车道 (修复绿路线粘连)</button>
+    <button onclick="jumpS('s4', 91)">#91 红转绿 33s 起步 + 4车道</button>
+    <button onclick="jumpS('s4', 440)">#440 760米进入主干道 + 4车道</button>
+  </div>
+  <div class="presets" id="presetsS3">
+    <span style="font-size:12px;color:#a78bfa;align-self:center;font-weight:600;">今晚黑夜行程 (094036) 关键帧秒跳：</span>
+    <button onclick="jumpS('s3', 599)">#599 夜间绿直行 33s + 右转3车道</button>
+    <button onclick="jumpS('s3', 395)">#395 夜间绿左转 20s + 4车道 (抗下轮干扰)</button>
+    <button onclick="jumpS('s3', 860)">#860 夜间红直行 25s + 4车道</button>
+    <button onclick="jumpS('s3', 1025)">#1025 夜间红直行 6s + 3车道</button>
+    <button onclick="jumpS('s3', 1049)">#1049 夜间 48km/h 车速球 + 4车道</button>
+    <button onclick="jumpS('s3', 1150)">#1150 夜间无车道紧凑转向卡 (84米左转)</button>
+    <button onclick="jumpS('s3', 1200)">#1200 夜间高德巡航模式</button>
+  </div>
+
+  <div class="presets" id="presetsS2">
+    <span style="font-size:12px;color:#38bdf8;align-self:center;font-weight:600;">今早行程 (12-14) 关键帧秒跳：</span>
+    <button onclick="jumpS('s2', 501)">#501 三位数红左转 134s + 蓝球12km/h</button>
+    <button onclick="jumpS('s2', 519)">#519 三位数红左转 114s + 7车道</button>
+    <button onclick="jumpS('s2', 433)">#433 绿波球 70km/h + 过滤独立圆泡(60)</button>
+    <button onclick="jumpS('s2', 453)">#453 贴顶绿左转 40s (隔离下轮138)</button>
+    <button onclick="jumpS('s2', 419)">#419 龙门架 [80][60] 零误报测速</button>
+    <button onclick="jumpS('s2', 226)">#226 双路口选近绿直行 36s</button>
+    <button onclick="jumpS('s2', 791)">#791 红直行 99s + 4车道</button>
+    <button onclick="jumpS('s2', 532)">#532 切回宝马原生主菜单 (高德隐去 · 车辆转速/踏板居中常驻!)</button>
+  </div>
+
+  <div class="presets" id="presetsS1">
+    <span style="font-size:12px;color:var(--muted);align-self:center;">昨日行程 (12-13) 关键帧秒跳：</span>
+    <button onclick="jumpOverspeedDemo()" style="border-color:#ef4444;color:#fca5a5;">🔥 演示 #394 测速80超速红光闪烁 (92km/h)</button>
+    <button onclick="jumpS('s1', 224)">#224 绿灯左转21+3车道</button>
+    <button onclick="jumpS('s1', 273)">#273 车标半遮挡绿直行39</button>
+    <button onclick="jumpS('s1', 331)">#331 暗色路口转向+5车道</button>
+    <button onclick="jumpS('s1', 372)">#372 区间测速80(过滤途经牌)</button>
+    <button onclick="jumpS('s1', 394)">#394 测速300m限80+5车道</button>
+    <button onclick="jumpS('s1', 800)">#800 测速385m限50+双红灯[6,6]</button>
+    <button onclick="jumpS('s1', 900)">#900 双红灯[左46,直45](过滤违停P)</button>
+    <button onclick="jumpS('s1', 120)">#120 宝马360环影 (高德隐去 · 车辆转速/踏板居中常驻!)</button>
+  </div>
+</div>
+
+<script>
+let curSession = 's2';
+let sessionCache = {};
+let frames = [];
+let curIdx = 501;
+let playing = false;
+let timer = null;
+
+const imgEl = document.getElementById('carplayImg');
+const hudCanvas = document.getElementById('hudCanvas');
+const ctx = hudCanvas.getContext('2d');
+const offscreen = document.createElement('canvas');
+offscreen.width = 1920; offscreen.height = 720;
+const offCtx = offscreen.getContext('2d', { willReadFrequently: true });
+
+const MODE_NAMES = ['非高德界面 (车辆转速/踏板常驻)', '高德全览/待机 (车辆转速/踏板常驻)', '高德巡航模式', '高德导航模式'];
+let animReq = null;
+
+function getEffectiveSpeed(f) {
+  const sim = parseInt(document.getElementById('simSpeed').value || '-1', 10);
+  if (sim >= 0) return sim;
+  return (typeof f.speed === 'number' && f.speed >= 0) ? f.speed : 58;
+}
+
+function getEffectivePowertrain(f) {
+  const spd = getEffectiveSpeed(f);
+  const prevSpd = (curIdx > 0 && frames[curIdx - 1]) ? getEffectiveSpeed(frames[curIdx - 1]) : spd;
+  const dSpd = spd - prevSpd;
+
+  let gearSel = document.getElementById('simGear').value;
+  let gear = gearSel;
+  if (gearSel === 'AUTO') {
+    if (spd === 0) gear = 'D1';
+    else if (spd < 18) gear = 'D2';
+    else if (spd < 34) gear = 'D3';
+    else if (spd < 52) gear = 'D4';
+    else if (spd < 70) gear = 'D5';
+    else if (spd < 88) gear = 'D6';
+    else if (spd < 108) gear = 'D7';
+    else gear = 'D8';
+  }
+
+  let rpm = parseInt(document.getElementById('simRpm').value || '-1', 10);
+  if (rpm < 0) {
+    if (spd === 0) rpm = 720;
+    else {
+      const gNum = (gear.length >= 2 && gear[1] >= '1' && gear[1] <= '8') ? parseInt(gear[1], 10) : 4;
+      const ratios = [0, 5.25, 3.36, 2.17, 1.72, 1.32, 1.00, 0.82, 0.64];
+      rpm = Math.min(6500, Math.max(1050, Math.round(780 + spd * 18.5 * (ratios[gNum] || 1.5))));
+    }
+  }
+
+  let thr = parseInt(document.getElementById('simThr').value || '-1', 10);
+  let brk = parseInt(document.getElementById('simBrk').value || '-1', 10);
+  if (thr < 0) {
+    if (spd === 0) thr = 0;
+    else if (dSpd >= 2) thr = Math.min(95, 28 + dSpd * 11);
+    else if (dSpd < -1) thr = 0;
+    else thr = Math.min(48, Math.max(12, Math.round(spd * 0.34)));
+  }
+  if (brk < 0) {
+    if (spd === 0) brk = 25; // Stationary foot-on-brake hold
+    else if (dSpd <= -2) brk = Math.min(100, 16 + (-dSpd) * 14);
+    else brk = 0;
+  }
+  let oil = parseInt(document.getElementById('simOil').value || '-1', 10);
+  let wat = parseInt(document.getElementById('simWat').value || '-1', 10);
+  if (oil < 0) {
+    // Realistic B48 warm-up progression across frame index (`98..104°C` normal operating temp)
+    oil = curIdx < 40 ? (58 + Math.round(curIdx * 0.9)) : (rpm >= 4500 ? 106 : 99);
+  }
+  if (wat < 0) {
+    wat = curIdx < 30 ? (54 + Math.round(curIdx * 1.1)) : (rpm >= 4500 ? 94 : 90);
+  }
+  return { gear, rpm, thr, brk, oil, wat };
+}
+
+function isCameraOverspeed(f) {
+  if (!document.getElementById('chkCam').checked || !document.getElementById('chkOverspeed').checked) return false;
+  if (!f) return false;
+  const spd = getEffectiveSpeed(f);
+  // 1) Point camera strictly within `<= 400m` (`dist > 0 && dist <= 400`)
+  if (f.cam && f.cam.on && f.cam.lim > 0 && f.cam.dist > 0 && f.cam.dist <= 400) {
+    if (spd > Math.floor(f.cam.lim * 1.05)) return true;
+  }
+  // 2) Continuous interval speed zone within final `<= 400m` while interval-overspeeding
+  if (f.iv && f.iv.on && f.iv.rem > 0 && f.iv.rem <= 400) {
+    if (f.iv.red || (f.iv.lim > 0 && f.iv.avg > f.iv.lim)) return true;
+  }
+  return false;
+}
+
+function isSpeedBallOverspeed(f) {
+  return Boolean(f && f.mode === 3 && f.ballOver);
+}
+
+function formatDistLabel(meters) {
+  if (meters < 1000) return meters + 'm';
+  const tenths = Math.round(meters / 100);
+  const ip = Math.floor(tenths / 10), fp = tenths % 10;
+  return (ip < 100 && fp > 0) ? `${ip}.${fp}km` : `${ip}km`;
+}
+
+function ensureOverspeedLoop() {
+  if (animReq) return;
+  const step = () => {
+    const f = frames[curIdx];
+    if (f && isCameraOverspeed(f)) {
+      renderHud(f);
+      animReq = requestAnimationFrame(step);
+    } else {
+      animReq = null;
+      if (f) renderHud(f);
+    }
+  };
+  animReq = requestAnimationFrame(step);
+}
+const DIR_NAMES = ['↑', '←', '→', '↩', '●'];
+
+function drawArrow(ctx, cx, cy, r, dir) {
+  ctx.save();
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = Math.max(2.6, r * 0.24);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  if (dir === 0) {
+    ctx.moveTo(cx, cy + r * 0.52); ctx.lineTo(cx, cy - r * 0.48);
+    ctx.moveTo(cx - r * 0.38, cy - r * 0.08); ctx.lineTo(cx, cy - r * 0.50); ctx.lineTo(cx + r * 0.38, cy - r * 0.08);
+  } else if (dir === 1) {
+    ctx.moveTo(cx + r * 0.52, cy); ctx.lineTo(cx - r * 0.48, cy);
+    ctx.moveTo(cx - r * 0.08, cy - r * 0.38); ctx.lineTo(cx - r * 0.50, cy); ctx.lineTo(cx - r * 0.08, cy + r * 0.38);
+  } else if (dir === 2) {
+    ctx.moveTo(cx - r * 0.52, cy); ctx.lineTo(cx + r * 0.48, cy);
+    ctx.moveTo(cx + r * 0.08, cy - r * 0.38); ctx.lineTo(cx + r * 0.50, cy); ctx.lineTo(cx + r * 0.08, cy + r * 0.38);
+  } else if (dir === 4) {
+    ctx.arc(cx, cy, r * 0.48, 0, Math.PI * 2);
+  } else {
+    ctx.moveTo(cx + r * 0.26, cy + r * 0.48); ctx.lineTo(cx + r * 0.26, cy - r * 0.20);
+    ctx.arc(cx, cy - r * 0.20, r * 0.26, 0, Math.PI, true);
+    ctx.lineTo(cx - r * 0.26, cy + r * 0.42);
+    ctx.moveTo(cx - r * 0.48, cy + r * 0.16); ctx.lineTo(cx - r * 0.26, cy + r * 0.44); ctx.lineTo(cx - r * 0.04, cy + r * 0.16);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function isCardNavy(r, g, b) {
+  return r <= 54 && g <= 72 && b >= 8 && b <= 94 && b >= r + 4;
+}
+
+// Compartmentalized Top-Left Card Analyzer matching `amap_vision.cpp` + `hud_renderer.cpp` v0.6.5:
+//   Stage 1: Clean top-padding slide gate (`y = navTopY + 12` & `+ 16`, where text/arrows never reach!)
+//   Stage 2: Side-gutter vertical segmentation (`x = 182, 780` -> `hdrBotY`, `laneTopY`, `cardBotY`)
+function segmentTopLeftCard(navTopY) {
+  const yPad1 = navTopY + 12, yPad2 = navTopY + 16;
+  const row1 = offCtx.getImageData(165, yPad1, 632, 1).data;
+  const row2 = offCtx.getImageData(165, yPad2, 632, 1).data;
+  let refR = -1, refG = 0, refB = 0;
+  for (const cx of [640, 460, 740]) {
+    const k = (cx - 165) * 4;
+    if (isCardNavy(row1[k], row1[k+1], row1[k+2]) && row1[k] <= 40) {
+      refR = row1[k]; refG = row1[k+1]; refB = row1[k+2]; break;
+    }
+  }
+  if (refR < 0) return null;
+  const isPad = (d, k) => {
+    const r = d[k], g = d[k+1], b = d[k+2];
+    if (isCardNavy(r, g, b) && Math.abs(r - refR) <= 13 && Math.abs(g - refG) <= 13 && Math.abs(b - refB) <= 15) return true;
+    const l = (r * 77 + g * 150 + b * 29) >> 8;
+    return l >= 180 && (Math.max(r, g, b) - Math.min(r, g, b)) <= 18;
+  };
+  let bestS = -1, bestE = -1, curS = -1, curLast = -1, gap = 0;
+  for (let i = 0; i <= 642; i++) {
+    const ok = (i < 632) && isPad(row1, i * 4) && isPad(row2, i * 4);
+    if (ok) {
+      if (curS < 0) curS = 165 + i;
+      curLast = 165 + i;
+      gap = 0;
+    } else if (curS >= 0) {
+      if (++gap >= 8 || i >= 632) {
+        if (curLast - curS > bestE - bestS) { bestS = curS; bestE = curLast; }
+        curS = -1; gap = 0;
+      }
+    }
+  }
+  if (bestS < 0 || bestS > 178 || bestE < 786 || bestE - bestS < 610) return null;
+
+  const refLum = (refR * 77 + refG * 150 + refB * 29) >> 8;
+  const gutL = offCtx.getImageData(182, navTopY + 156, 1, Math.min(188, 716 - (navTopY + 156))).data;
+  const gutR = offCtx.getImageData(780, navTopY + 156, 1, Math.min(188, 716 - (navTopY + 156))).data;
+  const gh = gutL.length >> 2;
+  let lastBothY = navTopY + 156, divY = 0;
+  for (let dy = 0; dy < gh; dy += 2) {
+    const y = navTopY + 156 + dy, k = dy * 4;
+    const lL = (gutL[k] * 77 + gutL[k+1] * 150 + gutL[k+2] * 29) >> 8;
+    const lR = (gutR[k] * 77 + gutR[k+1] * 150 + gutR[k+2] * 29) >> 8;
+    if (y >= navTopY + 196 && y <= navTopY + 264 && dy + 12 < gh) {
+      const kb = (dy + 12) * 4;
+      const lbL = (gutL[kb] * 77 + gutL[kb+1] * 150 + gutL[kb+2] * 29) >> 8;
+      const lbR = (gutR[kb] * 77 + gutR[kb+1] * 150 + gutR[kb+2] * 29) >> 8;
+      const trayBelow = isCardNavy(gutL[kb], gutL[kb+1], gutL[kb+2]) && isCardNavy(gutR[kb], gutR[kb+1], gutR[kb+2]) &&
+                        lbL <= refLum + 1 && lbR <= refLum + 1 && (lbL < refLum || Math.abs(lL - lbL) >= 2);
+      const isDiv = Math.abs(lL - lR) <= 6 && (lL <= Math.max(3, refLum - 2) || (lL >= refLum + 4 && lL <= 95));
+      if (isDiv && trayBelow) { if (!divY) divY = y; lastBothY = y; continue; }
+    }
+    if (isCardNavy(gutL[k], gutL[k+1], gutL[k+2]) && isCardNavy(gutR[k], gutR[k+1], gutR[k+2]) &&
+        gutL[k] <= 44 && gutR[k] <= 44 && lL <= refLum + 4 && lR <= refLum + 4) {
+      lastBothY = y;
+    } else if (y >= navTopY + 160) {
+      break;
+    }
+  }
+  let hdrBotY = lastBothY, laneTopY = 0;
+  if (lastBothY >= navTopY + 266) {
+    laneTopY = (divY >= navTopY + 196 && lastBothY - divY >= 64 && lastBothY - divY <= 92) ? (divY + 2) : (lastBothY - 78);
+    hdrBotY = laneTopY - 4;
+  }
+  return { navTopY, hdrBotY, laneTopY, cardBotY: lastBothY };
+}
+
+function extractFixedHeaderTile(navTopY, hdrBotY) {
+  const x0 = 184, x1 = 788;
+  const y0 = Math.max(16, navTopY + 12);
+  const y1 = Math.min(716, hdrBotY - 6);
+  const sw = x1 - x0 + 1, sh = y1 - y0 + 1;
+  if (sh < 110) return null;
+  const src = offCtx.getImageData(x0, y0, sw, sh);
+  const d = src.data;
+  let bgLum = 255;
+  for (const bx of [6, 156, 296, 456, 576]) {
+    const k = Math.min(sw - 1, bx) * 4;
+    const bl = (d[k] * 77 + d[k+1] * 150 + d[k+2] * 29) >> 8;
+    if (bl < bgLum) bgLum = bl;
+  }
+  let fgMinY = sh, fgMaxY = 0, fgMaxX = 0, primaryCnt = 0;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const i = (y * sw + x) * 4;
+      const r = d[i], g = d[i+1], b = d[i+2];
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
+      const delta = lum - bgLum;
+      const isGreen = (g >= 88 && g - r >= 40 && g >= b - 18);
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const isSec = (!isGreen && delta >= 18 && delta < 42 && sat <= 20);
+      if (!isGreen && delta < 22 && !isSec) {
+        d[i] = 0; d[i+1] = 0; d[i+2] = 0; d[i+3] = 0;
+      } else {
+        if (delta >= 45 || isGreen) primaryCnt++;
+        if (x > fgMaxX) fgMaxX = x;
+        if (y < fgMinY) fgMinY = y;
+        if (y > fgMaxY) fgMaxY = y;
+        if (isGreen) {
+          d[i] = Math.min(255, r + 10); d[i+1] = Math.min(245, Math.max(145, g + 32)); d[i+2] = Math.min(200, Math.max(95, b + 20)); d[i+3] = 248;
+        } else if (isSec) {
+          const v = Math.min(165, Math.max(110, 95 + delta * 2));
+          d[i] = v; d[i+1] = v + 6; d[i+2] = v + 14; d[i+3] = Math.min(210, Math.max(90, (delta - 14) * 9));
+        } else {
+          if (sat <= 48) {
+            const v = Math.min(255, Math.max(185, 170 + (delta >> 1)));
+            d[i] = v; d[i+1] = v; d[i+2] = v;
+          }
+          d[i+3] = Math.min(255, Math.max(55, Math.round((delta - 16) * 255 / 135)));
+        }
+      }
+    }
+  }
+  if (primaryCnt < 220 || fgMaxY - fgMinY < 96) return null;
+  const cw = Math.min(sw, Math.max(524, fgMaxX + 9));
+  const minY = Math.max(0, Math.min(6, fgMinY - 6));
+  const maxY = Math.min(sh - 1, Math.max(minY + 158, fgMaxY + 6));
+  const ch = maxY - minY + 1;
+  const tmp = document.createElement('canvas');
+  tmp.width = cw; tmp.height = ch;
+  tmp.getContext('2d').putImageData(src, 0, -minY);
+  return tmp;
+}
+
+function extractMattePatch(sx, sy, sw, sh, minLumDelta) {
+  if (sw < 40 || sh < 20) return null;
+  const src = offCtx.getImageData(sx, sy, sw, sh);
+  const d = src.data;
+  let bgLum = 255;
+  for (const bx of [8, 28, sw >> 1, Math.max(0, sw - 28), Math.max(0, sw - 8)]) {
+    const k = (Math.min(sh - 1, 4) * sw + Math.min(sw - 1, bx)) * 4;
+    const bl = (d[k] * 77 + d[k+1] * 150 + d[k+2] * 29) >> 8;
+    if (bl < bgLum) bgLum = bl;
+  }
+
+  let minX = sw, maxX = 0, minY = sh, maxY = 0, count = 0;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const i = (y * sw + x) * 4;
+      const lum = (d[i] * 77 + d[i+1] * 150 + d[i+2] * 29) >> 8;
+      const delta = lum - bgLum;
+      if (delta <= minLumDelta) {
+        d[i] = 0; d[i+1] = 0; d[i+2] = 0; d[i+3] = 0;
+      } else {
+        count++;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        const sat = Math.max(d[i], d[i+1], d[i+2]) - Math.min(d[i], d[i+1], d[i+2]);
+        if (sat <= 45) {
+          const v = delta >= 105 ? Math.min(255, 190 + (delta >> 1)) : Math.min(145, 75 + delta);
+          d[i] = v; d[i+1] = v; d[i+2] = v;
+        }
+        d[i+3] = Math.min(255, Math.max(55, (delta - 14) * 2));
+      }
+    }
+  }
+  if (count < 80 || maxX <= minX || maxY <= minY) return null;
+  const tmp = document.createElement('canvas');
+  const cw = Math.min(sw - minX, maxX - minX + 12);
+  const ch = Math.min(sh - minY, maxY - minY + 10);
+  tmp.width = cw; tmp.height = ch;
+  tmp.getContext('2d').putImageData(src, -Math.max(0, minX - 6), -Math.max(0, minY - 5));
+  return tmp;
+}
+
+function renderHud(f) {
+  ctx.clearRect(0, 0, 800, 480);
+  ctx.fillStyle = '#05070b';
+  ctx.fillRect(0, 0, 800, 480);
+
+  const showRef = document.getElementById('chkStockRef').checked;
+  const ox = parseInt(document.getElementById('offX').value || '0', 10);
+  const oy = parseInt(document.getElementById('offY').value || '0', 10);
+
+  if (showRef) {
+    // Real-car BMW G22 HUD physics (verified on Volvo XC60 windshield photo!):
+    // Whenever our right-side turn card is projected (`f.mode === 3` & `chkTurn`), BMW KOMBI automatically yields
+    // the native speedometer (`0 km/h`) to the BOTTOM-LEFT (`x ~ 175..330, y ~ 310..368`), leaving the entire right half clear!
+    // Only when there is NO turn card (`f.mode === 2` Cruise or user forces `chkStockCenter`) does KOMBI center the speed!
+    const hasHudTurnCard = (f.mode === 3 && document.getElementById('chkTurn').checked);
+    const centered = !hasHudTurnCard;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(160, 100, 456, 278);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+    ctx.font = '11px -apple-system, sans-serif';
+    ctx.fillText('宝马前挡 HUD 57% 光学安全窗 (x:160..616, y:100..378 · 有高德卡片时原厂车速自动让位左下角)', 160, 92);
+
+    const baseShift = centered ? 142 : 0;
+    ctx.globalAlpha = 0.48;
+    if (f.roadLimit > 0) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.arc(196 + baseShift, 330, 21, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 4.2; ctx.strokeStyle = '#ef4444'; ctx.stroke();
+      ctx.fillStyle = '#0f172a'; ctx.font = 'bold 17px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(String(f.roadLimit), 196 + baseShift, 336);
+    }
+
+    const spdX = (f.roadLimit > 0 ? 286 : 216) + baseShift;
+    ctx.fillStyle = '#fde68a'; ctx.font = 'bold 44px "SF Pro Display", sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(String(getEffectiveSpeed(f)), spdX, 342);
+    ctx.font = 'bold 15px sans-serif'; ctx.fillText('km/h', spdX + 46, 322);
+    ctx.fillStyle = '#94a3b8'; ctx.font = '11px sans-serif';
+    ctx.fillText(centered ? '(巡航无卡片：原厂底部居中车速区)' : '(导航有卡片：原厂车速自动让位左下角 · 右侧充足空间渲染多车道)', spdX + 58, 366);
+    ctx.restore();
+  }
+
+  const amapActive = (f.mode === 2 || f.mode === 3);
+  const over = amapActive && isCameraOverspeed(f);
+  const pulse = over ? (0.5 - 0.5 * Math.cos(((performance.now() % 380) / 380) * Math.PI * 2)) : 0;
+
+  // Top Overspeed Breathing Crimson Alert Bar (x:164..604, y:101..108 — matches v0.3.2 hud_renderer.cpp)
+  if (amapActive && over) {
+    ctx.save();
+    ctx.fillStyle = `rgba(255, 24, 36, ${(0.12 + 0.38 * pulse).toFixed(3)})`;
+    ctx.beginPath(); ctx.roundRect(160 + ox, 99 + oy, 448, 13, 6); ctx.fill();
+    ctx.fillStyle = `rgba(255, 52, 58, ${(0.38 + 0.62 * pulse).toFixed(3)})`;
+    ctx.beginPath(); ctx.roundRect(164 + ox, 101 + oy, 440, 5, 2.5); ctx.fill();
+    if (pulse > 0.35) {
+      ctx.fillStyle = `rgba(255, 175, 175, ${((pulse - 0.35) * 0.9).toFixed(3)})`;
+      ctx.beginPath(); ctx.roundRect(212 + ox, 102 + oy, 344, 3, 1.5); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  let curLeftY = (over ? 114 : 110) + oy;
+  // 1) Traffic lights (v0.4.5 balanced 58px capsule & reduced countdown font, supports 3-digit 100..199s & 2..3 phase strips)
+  if (amapActive && document.getElementById('chkLight').checked && f.lights && f.lights.length > 0) {
+    const n = Math.min(f.lights.length, 3);
+    const threeDig = (n === 1 && f.lights[0].s >= 100);
+    const pillH = n === 1 ? 58 : 56;
+    const itemW = n === 1 ? (threeDig ? 166 : 148) : (n === 2 ? 98 : 88);
+    const pillW = n === 1 ? itemW : (n * itemW + 10);
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.88)';
+    ctx.beginPath();
+    ctx.roundRect(164 + ox, curLeftY, pillW, pillH, pillH / 2);
+    ctx.fill();
+
+    for (let i = 0; i < n; i++) {
+      const ph = f.lights[i];
+      const baseCol = ph.c === 1 ? '#ff343a' : (ph.c === 2 ? '#ffc020' : '#24e080');
+      const col = baseCol;
+      const bx = 164 + ox + (n === 1 ? 30 : (5 + i * itemW + 20));
+      const by = curLeftY + pillH / 2;
+      const br = n === 1 ? 22.5 : (n === 2 ? 19.5 : 18);
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
+      ctx.save();
+      drawArrow(ctx, bx, by, n === 1 ? 17 : Math.round(br * 0.76), ph.d);
+      ctx.restore();
+      if (ph.s >= 0) {
+        ctx.fillStyle = baseCol;
+        const fontPx = n === 1 ? (threeDig ? 32 : 35) : (n === 2 ? 29 : 26);
+        ctx.font = `bold ${fontPx}px "SF Pro Display", monospace`;
+        ctx.textAlign = 'center';
+        const numOffset = n === 1 ? (threeDig ? 78 : 70) : (n === 2 ? 49 : 44);
+        ctx.fillText(String(ph.s), bx + numOffset, by + Math.round(fontPx * 0.35));
+      }
+    }
+    curLeftY += (n === 1 ? 64 : 62);
+  }
+
+  // 2) Point Speed Camera Alert + 2b) Coexisting Continuous Interval Speed Capsule (`v0.6.6`!)
+  const showPointCam = f.cam && f.cam.on && f.cam.lim > 0 &&
+                       !(f.cam.interval && f.iv && f.iv.on && !(f.cam.dist > 0));
+  const pointOver = over && showPointCam && f.cam.dist > 0 && f.cam.dist <= 400 &&
+                    getEffectiveSpeed(f) > Math.floor(f.cam.lim * 1.05);
+  if (amapActive && document.getElementById('chkCam').checked && showPointCam) {
+    const rcx = 191 + ox, rcy = curLeftY + 26;
+    if (pointOver) {
+      ctx.save();
+      ctx.fillStyle = `rgba(220, 20, 32, ${(0.22 + 0.54 * pulse).toFixed(3)})`;
+      ctx.beginPath(); ctx.roundRect(160 + ox, curLeftY - 4, 160, 60, 30); ctx.fill();
+      ctx.lineWidth = 4 + 3 * pulse;
+      ctx.strokeStyle = `rgba(255, 36, 44, ${(0.20 + 0.60 * pulse).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(rcx, rcy, 25.5 + 3.0 * pulse, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+
+      if (pulse >= 0.45) {
+        ctx.fillStyle = '#eb1c26';
+        ctx.beginPath(); ctx.arc(rcx, rcy, 23.5, 0, Math.PI * 2); ctx.fill();
+        ctx.lineWidth = 4.5; ctx.strokeStyle = '#ffd2d2'; ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+      } else {
+        ctx.fillStyle = '#fcebec';
+        ctx.beginPath(); ctx.arc(rcx, rcy, 23.5, 0, Math.PI * 2); ctx.fill();
+        ctx.lineWidth = 5.4; ctx.strokeStyle = '#ff2028'; ctx.stroke();
+        ctx.fillStyle = '#a00c12';
+      }
+    } else {
+      if (f.cam.dist > 0 || f.cam.interval) {
+        ctx.fillStyle = 'rgba(12, 16, 24, 0.88)';
+        ctx.beginPath();
+        ctx.roundRect(164 + ox, curLeftY, 152, 52, 26);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.arc(rcx, rcy, 23.5, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 5.2; ctx.strokeStyle = '#f52a30'; ctx.stroke();
+      ctx.fillStyle = '#111827';
+    }
+    ctx.font = 'bold 21px "SF Pro Display", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(String(f.cam.lim), rcx, rcy + 7);
+
+    if (f.cam.interval && !(f.iv && f.iv.on)) {
+      ctx.fillStyle = pointOver ? '#eb242e' : '#1c7af2';
+      ctx.beginPath(); ctx.roundRect(222 + ox, curLeftY + 11, 88, 30, 9); ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      if (f.cam.dist > 0) {
+        ctx.font = 'bold 16px "SF Pro Display", sans-serif';
+        ctx.fillText(formatDistLabel(f.cam.dist), 266 + ox, rcy + 6);
+      } else {
+        ctx.font = 'bold 14px "PingFang SC", sans-serif';
+        ctx.fillText('区间测速', 266 + ox, rcy + 5);
+      }
+    } else if (f.cam.dist > 0) {
+      ctx.fillStyle = (pointOver && pulse >= 0.45) ? '#ffffff' : '#ffd640';
+      ctx.font = 'bold 22px "SF Pro Display", sans-serif';
+      ctx.fillText(f.cam.dist + 'm', 266 + ox, rcy + 8);
+    }
+    curLeftY += 56;
+  }
+
+  // 2b) Continuous Vertical Interval Average-Speed Capsule (`[(120) 117 | 7.8km]` or red `[(80) 83 | 981m]`)
+  if (amapActive && document.getElementById('chkCam').checked && f.iv && f.iv.on) {
+    const iv = f.iv;
+    const ivRed = iv.red || (iv.lim > 0 && iv.avg > iv.lim);
+    const ivH = (curLeftY - oy > 180) ? 40 : 44;
+    const ivX = 164 + ox;
+    const ivY = Math.min(curLeftY, 212 + oy);
+    const ivW = 206;
+
+    ctx.fillStyle = ivRed ? 'rgba(255, 110, 118, 0.94)' : 'rgba(96, 178, 255, 0.92)';
+    ctx.beginPath(); ctx.roundRect(ivX - 1, ivY - 1, ivW + 2, ivH + 2, ivH / 2 + 1); ctx.fill();
+    ctx.fillStyle = ivRed ? 'rgba(216, 26, 38, 0.94)' : 'rgba(20, 108, 228, 0.93)';
+    ctx.beginPath(); ctx.roundRect(ivX, ivY, ivW, ivH, ivH / 2); ctx.fill();
+
+    const midY = ivY + ivH * 0.5;
+    let curX = ivX + 12;
+    if (iv.lim > 0) {
+      const rCx = ivX + ivH * 0.5 + 1, rR = ivH * 0.41;
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath(); ctx.arc(rCx, midY, rR, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 3.8; ctx.strokeStyle = '#f2262e'; ctx.stroke();
+      ctx.fillStyle = '#111827';
+      ctx.font = `bold ${iv.lim >= 100 ? 13 : 15}px "SF Pro Display", sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText(String(iv.lim), rCx, midY + 5);
+      curX = ivX + ivH + 4;
+    }
+    if (iv.avg >= 0 && iv.rem >= 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 19px "SF Pro Display", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(iv.avg), curX + 24, midY + 6.5);
+      const divX = curX + 52;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(divX, ivY + 9); ctx.lineTo(divX, ivY + ivH - 9); ctx.stroke();
+      ctx.fillStyle = '#fff6c3';
+      ctx.font = 'bold 17px "SF Pro Display", monospace';
+      ctx.fillText(formatDistLabel(iv.rem), (divX + ivX + ivW - 6) * 0.5, midY + 6);
+    } else if (iv.rem >= 0) {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 18px "SF Pro Display", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(formatDistLabel(iv.rem), (curX + ivX + ivW - 6) * 0.5, midY + 6);
+    }
+    curLeftY += ivH + 6;
+  }
+
+  // 3) Right-side Turn + Amap Multi-Lane Card (v0.3.2 coordinates rightX=392, y=112)
+  if (document.getElementById('chkTurn').checked && f.mode === 3 && imgEl.complete && imgEl.naturalWidth === 1920) {
+    // Helper to extract settled `[turnPatch, lanePatch]` from any loaded Image `im` + frame `fr`:
+    const extractSettledCardAndLanes = (im, fr) => {
+      offCtx.drawImage(im, 0, 0, 1920, 720);
+      let topHits = 0, shiftHits = 0;
+      for (const cx of [340, 520, 640, 740]) {
+        const p44 = offCtx.getImageData(cx, 44, 1, 1).data;
+        const p200 = offCtx.getImageData(cx, 200, 1, 1).data;
+        const p168 = offCtx.getImageData(cx, 168, 1, 1).data;
+        const p324 = offCtx.getImageData(cx, 324, 1, 1).data;
+        if (isCardNavy(p44[0], p44[1], p44[2]) && p44[0] <= 46 && isCardNavy(p200[0], p200[1], p200[2]) && p200[0] <= 46) topHits++;
+        if (isCardNavy(p168[0], p168[1], p168[2]) && p168[0] <= 46 && isCardNavy(p324[0], p324[1], p324[2]) && p324[0] <= 46 &&
+            (!isCardNavy(p44[0], p44[1], p44[2]) || p44[0] >= 47)) shiftHits++;
+      }
+      const yShift = (shiftHits >= 2 && topHits < 3) ? 124 : 0;
+      const seg = segmentTopLeftCard(20 + yShift);
+      if (!seg) return null;
+      const tPatch = extractFixedHeaderTile(seg.navTopY, seg.hdrBotY);
+      if (!tPatch) return null;
+      let lPatch = null;
+      let jPatch = null;
+      if (seg.laneTopY > 0 && fr.lanes && fr.lanes.length >= 2) {
+        lPatch = extractMattePatch(215, seg.laneTopY + 10, 540, Math.min(60, seg.cardBotY - seg.laneTopY - 14), 18);
+      } else {
+        // Detect & matte Amap enlarged Junction Detail Card (`s5 #38..41` at `y = 190..596`)
+        const ySeam = 186 + yShift;
+        if (ySeam + 220 < 720) {
+          let seamCnt = 0, arrowCnt = 0;
+          const jData = offCtx.getImageData(166, ySeam + 4, 628, Math.min(410, 712 - ySeam));
+          const jd = jData.data, jw = 628, jh = jData.height;
+          for (let x = 40; x < 588; x += 36) {
+            const pA = offCtx.getImageData(166 + x, ySeam - 12, 1, 1).data;
+            const pB = offCtx.getImageData(166 + x, ySeam + 16, 1, 1).data;
+            if (Math.abs(pA[0] - pB[0]) + Math.abs(pA[1] - pB[1]) + Math.abs(pA[2] - pB[2]) >= 42) seamCnt++;
+          }
+          if (seamCnt >= 9) {
+            for (let y = 16; y < jh - 16; y += 6) {
+              for (let x = 24; x < jw - 24; x += 6) {
+                const i = (y * jw + x) * 4;
+                if ((jd[i] >= 180 && jd[i+1] >= 140 && jd[i+2] <= 75) ||
+                    (jd[i+2] >= 195 && jd[i+1] >= 120 && jd[i] <= 105)) arrowCnt++;
+              }
+            }
+          }
+          if (arrowCnt >= 14) {
+            const dstW = 212, dstH = 128;
+            const jCanvas = document.createElement('canvas');
+            jCanvas.width = dstW; jCanvas.height = dstH;
+            const jCtx = jCanvas.getContext('2d');
+            const outImg = jCtx.createImageData(dstW, dstH);
+            const od = outImg.data;
+            for (let dy = 0; dy < dstH; dy++) {
+              const sy = Math.min(jh - 1, Math.floor((dy * jh) / dstH));
+              for (let dx = 0; dx < dstW; dx++) {
+                const sx = Math.min(jw - 1, Math.floor((dx * jw) / dstW));
+                const si = (sy * jw + sx) * 4, di = (dy * dstW + dx) * 4;
+                const r = jd[si], g = jd[si+1], b = jd[si+2];
+                const lum = (r * 77 + g * 150 + b * 29) >> 8;
+                const isY = (r >= 175 && g >= 130 && b <= 90 && r - b >= 95);
+                const isC = (b >= 195 && g >= 120 && r <= 110 && b - r >= 90);
+                const isG = (g >= 108 && g - r >= 28 && g - b >= 10);
+                const isW = (!isG && lum >= 158 && (Math.max(r, g, b) - Math.min(r, g, b)) <= 42);
+                const isR = (!isG && lum <= 104 && (Math.max(r, g, b) - Math.min(r, g, b)) <= 38);
+                if (isY) { od[di]=255; od[di+1]=214; od[di+2]=28; od[di+3]=255; }
+                else if (isC) { od[di]=52; od[di+1]=218; od[di+2]=255; od[di+3]=255; }
+                else if (isW) { const v=Math.min(255, lum+38); od[di]=v; od[di+1]=v; od[di+2]=v; od[di+3]=248; }
+                else if (isR) { od[di]=38; od[di+1]=48; od[di+2]=64; od[di+3]=236; }
+                else { od[di]=12; od[di+1]=18; od[di+2]=26; od[di+3]=150; }
+              }
+            }
+            jCtx.putImageData(outImg, 0, 0);
+            jPatch = jCanvas;
+          }
+        }
+      }
+      return { turnPatch: tPatch, lanePatch: lPatch, juncPatch: jPatch };
+    };
+
+    let settled = extractSettledCardAndLanes(imgEl, f);
+    if (settled) {
+      window._lastSettled = settled;
+      window._lastSettledSession = curSession;
+      window._lastSettledIdx = curIdx;
+    } else {
+      // Turn card is mid-slide / mid-transition! Do NOT rush or scrape raw bright map background (`extractMattePatch` white trapezoid)!
+      // Hold the previous settled card + lane bar cleanly; if the user scrubbed backward or jumped directly onto this transition frame,
+      // asynchronously load `curIdx - 1` so even backward scrubbing / direct jump displays the crisp pre-transition card!
+      if (window._lastSettled && window._lastSettledSession === curSession &&
+          curIdx > (window._lastSettledIdx ?? -99) && (curIdx - window._lastSettledIdx) <= 3) {
+        settled = window._lastSettled;
+      } else if (curIdx > 0 && frames[curIdx - 1] && frames[curIdx - 1].mode === 3 && window._fetchingPrevIdx !== curIdx) {
+        window._fetchingPrevIdx = curIdx;
+        const prevIdx = curIdx - 1;
+        const prevF = frames[prevIdx];
+        const prevImg = new Image();
+        prevImg.onload = () => {
+          const prevSettled = extractSettledCardAndLanes(prevImg, prevF);
+          if (prevSettled) {
+            window._lastSettled = prevSettled;
+            window._lastSettledSession = curSession;
+            window._lastSettledIdx = prevIdx;
+            if (curIdx === prevIdx + 1) renderHud(frames[curIdx]);
+          }
+          window._fetchingPrevIdx = -1;
+        };
+        prevImg.src = `/frames_${curSession}/` + prevF.file;
+      }
+    }
+
+    const rightX = 388 + ox, rightW = 220;
+    let curRightY = 112 + oy;
+    const turnPatch = settled ? settled.turnPatch : null;
+    const lanePatch = settled ? settled.lanePatch : null;
+    const juncPatch = settled ? settled.juncPatch : null;
+
+    if (turnPatch) {
+      const sc = Math.min(rightW / Math.max(524, turnPatch.width), 96 / turnPatch.height);
+      const dw = Math.round(turnPatch.width * sc), dh = Math.round(turnPatch.height * sc);
+      ctx.drawImage(turnPatch, rightX, curRightY, dw, dh);
+      curRightY += dh + 10;
+    }
+    if (lanePatch) {
+      const lsc = Math.min((rightW - 12) / lanePatch.width, 46 / lanePatch.height);
+      const lw = Math.round(lanePatch.width * lsc), lh = Math.round(lanePatch.height * lsc);
+      const pillW = Math.min(rightW, Math.max(lw + 24, 136));
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.84)';
+      ctx.beginPath();
+      ctx.roundRect(rightX, curRightY - 4, pillW, lh + 12, 12);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(82, 102, 128, 0.78)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(rightX + 8, curRightY - 5); ctx.lineTo(rightX + pillW - 8, curRightY - 5); ctx.stroke();
+      ctx.drawImage(lanePatch, rightX + ((pillW - lw) >> 1), curRightY + 2, lw, lh);
+    } else if (juncPatch) {
+      const maxAvailH = Math.max(64, (326 + oy) - curRightY);
+      const jsc = Math.min((rightW - 8) / juncPatch.width, Math.min(108, maxAvailH - 8) / juncPatch.height);
+      const jw = Math.round(juncPatch.width * jsc), jh = Math.round(juncPatch.height * jsc);
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.85)';
+      ctx.beginPath(); ctx.roundRect(rightX, curRightY - 4, jw + 8, jh + 8, 10); ctx.fill();
+      ctx.strokeStyle = 'rgba(82, 102, 128, 0.78)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(rightX + 8, curRightY - 5); ctx.lineTo(rightX + jw, curRightY - 5); ctx.stroke();
+      ctx.drawImage(juncPatch, rightX + 4, curRightY, jw, jh);
+    }
+  }
+
+  // 4) ZONE C: Powertrain Gear + RPM + Pedals + Fixed Speedometer Red Overspeed Cap ABOVE BMW's HUD Speed (`v0.6.6`!)
+  const showTach = document.getElementById('chkTach').checked;
+  const showPedals = document.getElementById('chkPedals').checked;
+  const ballOver = isSpeedBallOverspeed(f);
+  if (showTach || showPedals || ballOver) {
+    const pt = getEffectivePowertrain(f);
+    const hasCardYield = (document.getElementById('chkTurn').checked && f.mode === 3);
+    const centered = !hasCardYield;
+    const baseX = (centered ? 320 : 168) + ox;
+    const baseY = 256 + oy;
+    const tachW = showTach ? 156 : 0;
+    const pedalW = showPedals ? 40 : 0;
+    const stripW = tachW + (showTach && showPedals ? 6 : 0) + pedalW;
+    const stripH = 36;
+
+    if (showTach || showPedals) {
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
+      ctx.beginPath(); ctx.roundRect(baseX, baseY, stripW, stripH, 11); ctx.fill();
+    }
+    if (ballOver) {
+      const capW = Math.max(stripW, 156);
+      const capY = (showTach || showPedals) ? (baseY + stripH + 3) : (292 + oy);
+      ctx.fillStyle = '#ff3038';
+      ctx.beginPath(); ctx.roundRect(baseX, capY, capW, 5, 2); ctx.fill();
+    }
+
+    if (showTach) {
+      const g0 = pt.gear[0] || 'D';
+      const gearCol = (g0 === 'S' || g0 === 'M') ? '#ffa826' : (g0 === 'R' ? '#ff4c4c' : '#ffd680');
+      ctx.fillStyle = gearCol;
+      ctx.font = 'bold 20px "SF Pro Display", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(pt.gear, baseX + 11, baseY + 21);
+
+      const divX = baseX + (pt.gear.length >= 2 ? 43 : 30);
+      ctx.strokeStyle = 'rgba(90, 110, 138, 0.72)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(divX, baseY + 7); ctx.lineTo(divX, baseY + 22); ctx.stroke();
+
+      const rpm = Math.max(0, Math.min(8000, pt.rpm));
+      ctx.fillStyle = rpm >= 5800 ? '#ff4040' : (rpm >= 4200 ? '#ffbe2c' : '#ecf2fa');
+      ctx.font = 'bold 18px "SF Pro Display", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(rpm), (divX + 6 + baseX + tachW - 8) * 0.5, baseY + 20.5);
+
+      // Progressive BMW M-style RPM bar along bottom (`y = baseY + 28`)
+      const barX = baseX + 10, barY = baseY + 28, barW = tachW - 20;
+      ctx.fillStyle = 'rgba(42, 52, 68, 0.85)';
+      ctx.beginPath(); ctx.roundRect(barX, barY, barW, 4, 2); ctx.fill();
+      const fillW = Math.round(barW * Math.min(1, rpm / 6800));
+      if (fillW >= 3) {
+        const gEnd = Math.round(barW * (4200 / 6800));
+        const aEnd = Math.round(barW * (5800 / 6800));
+        const s1 = Math.min(fillW, gEnd);
+        if (s1 > 0) { ctx.fillStyle = '#ebf0f8'; ctx.beginPath(); ctx.roundRect(barX, barY, s1, 4, 2); ctx.fill(); }
+        if (fillW > gEnd) {
+          const s2 = Math.min(fillW, aEnd) - gEnd;
+          if (s2 > 0) { ctx.fillStyle = '#ffb624'; ctx.fillRect(barX + gEnd, barY, s2, 4); }
+        }
+        if (fillW > aEnd) {
+          const s3 = fillW - aEnd;
+          if (s3 > 0) { ctx.fillStyle = '#ff343a'; ctx.fillRect(barX + aEnd, barY, s3, 4); }
+        }
+      }
+    }
+
+    if (showPedals) {
+      let pedX0 = baseX + (showTach ? (tachW + 2) : 8);
+      if (showTach) {
+        ctx.strokeStyle = 'rgba(82, 102, 128, 0.70)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.moveTo(pedX0, baseY + 6); ctx.lineTo(pedX0, baseY + stripH - 6); ctx.stroke();
+        pedX0 += 8;
+      }
+      const colH = 26, colW = 8, colY0 = baseY + 5;
+      const brkX = pedX0, thrX = pedX0 + 13;
+
+      // Left column: Red Brake effort (`0..100%`)
+      ctx.fillStyle = 'rgba(46, 30, 36, 0.86)';
+      ctx.beginPath(); ctx.roundRect(brkX, colY0, colW, colH, 3); ctx.fill();
+      if (pt.brk > 0) {
+        const fh = Math.max(2, Math.round(colH * (pt.brk / 100)));
+        ctx.fillStyle = pt.brk >= 75 ? '#ff2a30' : '#ff4448';
+        ctx.beginPath(); ctx.roundRect(brkX, colY0 + colH - fh, colW, fh, 2); ctx.fill();
+      }
+
+      // Right column: Emerald/Cyan Throttle opening (`0..100%`, cyan-blue ONLY at WOT `>= 92%`)
+      ctx.fillStyle = 'rgba(26, 44, 42, 0.86)';
+      ctx.beginPath(); ctx.roundRect(thrX, colY0, colW, colH, 3); ctx.fill();
+      if (pt.thr > 0) {
+        const fh = Math.max(2, Math.round(colH * (pt.thr / 100)));
+        ctx.fillStyle = pt.thr >= 92 ? '#38d2ff' : '#24e080';
+        ctx.beginPath(); ctx.roundRect(thrX, colY0 + colH - fh, colW, fh, 2); ctx.fill();
+      }
+    }
+  }
+
+  // 4b) ZONE D: Bottom-Right Engine Oil + Coolant Temperature Pill (`x: 452..608, y: 334..366`, ALL-SCENE persistent!)
+  if (document.getElementById('chkTemps').checked) {
+    const pt = getEffectivePowertrain(f);
+    const pillW = 156, pillH = 32;
+    const pillX = 608 + ox - pillW, pillY = 334 + oy;
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
+    ctx.beginPath(); ctx.roundRect(pillX, pillY, pillW, pillH, 10); ctx.fill();
+
+    const tempCol = (t, cold, warn, crit) => t < cold ? '#5ac8fa' : (t >= crit ? '#ff3a3e' : (t >= warn ? '#ffba2a' : '#ecf2fa'));
+    const midY = pillY + pillH / 2;
+
+    // Oil droplet icon + Oil Temp °C
+    const oxIcon = pillX + 14;
+    ctx.fillStyle = '#ffc444';
+    ctx.beginPath();
+    ctx.moveTo(oxIcon, midY - 6.5);
+    ctx.lineTo(oxIcon - 4.2, midY + 1.5);
+    ctx.arc(oxIcon, midY + 2.5, 4.2, Math.PI * 0.9, Math.PI * 0.1, true);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = tempCol(pt.oil, 72, 116, 125);
+    ctx.font = 'bold 16.5px "SF Pro Display", monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(`${pt.oil}°C`, oxIcon + 9, midY + 5.5);
+
+    // Subtle center divider
+    const divX = pillX + 80;
+    ctx.strokeStyle = 'rgba(82, 102, 128, 0.70)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(divX, pillY + 7); ctx.lineTo(divX, pillY + pillH - 7); ctx.stroke();
+
+    // Coolant thermometer + wave icon + Coolant Temp °C
+    const wxIcon = divX + 12;
+    ctx.strokeStyle = '#4cc2ff';
+    ctx.fillStyle = '#4cc2ff';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath(); ctx.arc(wxIcon, midY + 3.2, 2.8, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(wxIcon, midY - 6.2); ctx.lineTo(wxIcon, midY + 2.5);
+    ctx.moveTo(wxIcon + 0.5, midY - 4.5); ctx.lineTo(wxIcon + 3.5, midY - 4.5);
+    ctx.moveTo(wxIcon + 0.5, midY - 1.5); ctx.lineTo(wxIcon + 3.5, midY - 1.5);
+    ctx.moveTo(wxIcon - 5.2, midY + 7.2); ctx.lineTo(wxIcon + 5.2, midY + 7.2);
+    ctx.stroke();
+
+    ctx.fillStyle = tempCol(pt.wat, 68, 110, 117);
+    ctx.font = 'bold 16.5px "SF Pro Display", monospace';
+    ctx.fillText(`${pt.wat}°C`, wxIcon + 9, midY + 5.5);
+  }
+
+  // 5) Cabin Ambient Light Strip Live Simulation (`v0.6.2`: ONLY steady Red on camera overspeed, persistent original-color backup!)
+  const ambStrip = document.getElementById('ambientLedStrip');
+  const ambLbl   = document.getElementById('ambientStateLbl');
+  const hudVp    = document.getElementById('hudViewport');
+  const ambOn    = document.getElementById('chkAmbient').checked;
+  if (!ambOn) {
+    ambStrip.style.background = '#334155';
+    ambStrip.style.boxShadow = 'none';
+    ambLbl.style.color = '#94a3b8';
+    ambLbl.textContent = '⚪ 氛围灯联动已关闭';
+    hudVp.style.boxShadow = 'none';
+  } else if (amapActive && over) {
+    ambStrip.style.background = 'linear-gradient(90deg, #dc2626, #ff4448, #dc2626)';
+    ambStrip.style.boxShadow = '0 0 16px rgba(239,68,68,0.85)';
+    ambLbl.style.color = '#f87171';
+    ambLbl.textContent = '🔴 测速超速 · 变红警示 (原色已落盘备份)';
+    hudVp.style.boxShadow = '0 0 14px rgba(239,68,68,0.32)';
+  } else {
+    ambStrip.style.background = 'linear-gradient(90deg, #2563eb, #60a5fa, #2563eb)';
+    ambStrip.style.boxShadow = '0 0 12px rgba(59,130,246,0.65)';
+    ambLbl.style.color = '#60a5fa';
+    ambLbl.textContent = '🔵 原车设置色 (红绿灯不干扰)';
+    hudVp.style.boxShadow = 'none';
+  }
+}
+
+function showFrame(idx) {
+  if (!frames.length) return;
+  curIdx = Math.max(0, Math.min(frames.length - 1, idx));
+  const f = frames[curIdx];
+  document.getElementById('scrubber').value = curIdx;
+  document.getElementById('idxLabel').textContent = `${curIdx} / ${frames.length - 1}`;
+  document.getElementById('frameName').textContent = f.file.replace('.jpg', '');
+  document.getElementById('statUs').textContent = (f.us / 1000).toFixed(2) + ' ms';
+
+  const sb = document.getElementById('sceneBadge');
+  sb.className = 'badge mode-' + f.mode;
+  sb.textContent = MODE_NAMES[f.mode] || '?';
+
+  const parts = [];
+  const effSpd = getEffectiveSpeed(f);
+  const pt = getEffectivePowertrain(f);
+  parts.push(`车速: ${effSpd}km/h`);
+  if (document.getElementById('chkTach').checked) parts.push(`${pt.gear} ${pt.rpm}rpm`);
+  if (document.getElementById('chkPedals').checked) parts.push(`油门${pt.thr}% 刹车${pt.brk}%`);
+  if (document.getElementById('chkTemps').checked) parts.push(`油温${pt.oil}°C 水温${pt.wat}°C`);
+  if (f.mode === 2 || f.mode === 3) {
+    if (typeof f.turnDist === 'number' && f.turnDist >= 0) {
+      parts.push(`路口: ${f.turnDist}m`);
+    }
+    if (f.lights.length) {
+      parts.push('红绿灯: ' + f.lights.map(l => `${l.c===1?'🔴':l.c===2?'🟡':'🟢'}${DIR_NAMES[l.d]}${l.s>=0?l.s+'s':''}${l.k?'(续命)':''}`).join(' '));
+    }
+    if (isSpeedBallOverspeed(f)) {
+      parts.push('🟥车速球标红');
+    }
+    if (f.cam && f.cam.on) {
+      const flashNow = isCameraOverspeed(f);
+      parts.push(`探头: (${f.cam.lim}) ${f.cam.interval ? '区间牌' : (f.cam.dist>0 ? f.cam.dist+'m' : '')}${flashNow ? ' 🔥<=400m闪烁!' : ''}`);
+    }
+    if (f.iv && f.iv.on) {
+      parts.push(`${f.iv.red ? '🟥' : '🟦'}区间测速: 均速${f.iv.avg}km/h 剩${formatDistLabel(f.iv.rem)}`);
+    }
+    if (f.lanes.length) {
+      parts.push(`高德车道: ${f.lanes.length}条`);
+    }
+  }
+  document.getElementById('hudSummary').textContent = parts.length ? parts.join(' · ') : '当前无额外叠加';
+
+  imgEl.onload = () => { renderHud(f); if (isCameraOverspeed(f)) ensureOverspeedLoop(); };
+  imgEl.src = `/frames_${curSession}/` + f.file;
+}
+
+const SESSION_URLS = {
+  s9: '/perception_104112.json',
+  s8: '/perception_011456.json',
+  s7: '/perception_094737.json',
+  s6: '/perception_102747.json',
+  s5: '/perception_094106.json',
+  s4: '/perception_012525.json',
+  s3: '/perception_094036.json',
+  s2: '/perception_1312.json',
+  s1: '/perception_1423.json',
+};
+const SESSION_DEFAULT_IDX = { s9: 1556, s8: 744, s7: 946, s6: 367, s5: 41, s4: 58, s3: 599, s2: 501, s1: 600 };
+
+async function loadSession(sess, targetIdx) {
+  curSession = sess;
+  document.getElementById('selSession').value = sess;
+  window._lastSettled = null;
+  window._lastSettledIdx = -99;
+  window._fetchingPrevIdx = -1;
+  if (!sessionCache[sess]) {
+    const r = await fetch(SESSION_URLS[sess] || '/perception_094106.json');
+    sessionCache[sess] = await r.json();
+  }
+  frames = sessionCache[sess];
+  document.getElementById('scrubber').max = Math.max(0, frames.length - 1);
+  showFrame(typeof targetIdx === 'number' ? targetIdx : (SESSION_DEFAULT_IDX[sess] ?? 0));
+}
+
+function resetSimControls() {
+  document.getElementById('simSpeed').value = -1;
+  document.getElementById('simSpeedLbl').textContent = '跟随实采';
+  document.getElementById('simGear').value = 'AUTO';
+  document.getElementById('simRpm').value = -1;
+  document.getElementById('simRpmLbl').textContent = '自动推导';
+  document.getElementById('simThr').value = -1;
+  document.getElementById('simThrLbl').textContent = '自动';
+  document.getElementById('simBrk').value = -1;
+  document.getElementById('simBrkLbl').textContent = '自动';
+  document.getElementById('simOil').value = -1;
+  document.getElementById('simOilLbl').textContent = '自动';
+  document.getElementById('simWat').value = -1;
+  document.getElementById('simWatLbl').textContent = '自动';
+}
+
+function jump(idx) {
+  resetSimControls();
+  showFrame(idx);
+}
+function jumpS(sess, idx) {
+  resetSimControls();
+  if (curSession !== sess) loadSession(sess, idx);
+  else showFrame(idx);
+}
+function jumpOverspeedDemo() {
+  resetSimControls();
+  document.getElementById('simSpeed').value = 92;
+  document.getElementById('simSpeedLbl').textContent = '92 km/h';
+  if (curSession !== 's1') loadSession('s1', 394);
+  else showFrame(394);
+}
+function jumpTrackDemo() {
+  document.getElementById('simSpeed').value = 78;
+  document.getElementById('simSpeedLbl').textContent = '78 km/h';
+  document.getElementById('simGear').value = 'S3';
+  document.getElementById('simRpm').value = 5400;
+  document.getElementById('simRpmLbl').textContent = '5400';
+  document.getElementById('simThr').value = 92;
+  document.getElementById('simThrLbl').textContent = '92%';
+  document.getElementById('simBrk').value = 0;
+  document.getElementById('simBrkLbl').textContent = '0%';
+  if (curSession !== 's7') loadSession('s7', 351);
+  else showFrame(351);
+}
+function jumpBrakeDemo() {
+  document.getElementById('simSpeed').value = 26;
+  document.getElementById('simSpeedLbl').textContent = '26 km/h';
+  document.getElementById('simGear').value = 'D3';
+  document.getElementById('simRpm').value = 1850;
+  document.getElementById('simRpmLbl').textContent = '1850';
+  document.getElementById('simThr').value = 0;
+  document.getElementById('simThrLbl').textContent = '0%';
+  document.getElementById('simBrk').value = 68;
+  document.getElementById('simBrkLbl').textContent = '68%';
+  if (curSession !== 's7') loadSession('s7', 967);
+  else showFrame(967);
+}
+function jumpColdStartDemo() {
+  resetSimControls();
+  document.getElementById('simOil').value = 46;
+  document.getElementById('simOilLbl').textContent = '46°C';
+  document.getElementById('simWat').value = 52;
+  document.getElementById('simWatLbl').textContent = '52°C';
+  if (curSession !== 's7') loadSession('s9', 1556);
+  else showFrame(182);
+}
+
+document.getElementById('selSession').addEventListener('change', e => loadSession(e.target.value));
+document.getElementById('simSpeed').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simSpeedLbl').textContent = v < 0 ? '跟随实采' : `${v} km/h`;
+  if (frames[curIdx]) { showFrame(curIdx); ensureOverspeedLoop(); }
+});
+document.getElementById('simGear').addEventListener('change', () => { if (frames[curIdx]) showFrame(curIdx); });
+document.getElementById('simRpm').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simRpmLbl').textContent = v < 0 ? '自动推导' : String(v);
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simThr').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simThrLbl').textContent = v < 0 ? '自动' : `${v}%`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simBrk').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simBrkLbl').textContent = v < 0 ? '自动' : `${v}%`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simOil').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simOilLbl').textContent = v < 0 ? '自动' : `${v}°C`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simWat').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simWatLbl').textContent = v < 0 ? '自动' : `${v}°C`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('scrubber').addEventListener('input', e => showFrame(parseInt(e.target.value, 10)));
+document.getElementById('btnPrev').onclick = () => showFrame(curIdx - 1);
+document.getElementById('btnNext').onclick = () => showFrame(curIdx + 1);
+['chkStockRef', 'chkStockCenter', 'chkTurn', 'chkLight', 'chkCam', 'chkOverspeed', 'chkTach', 'chkPedals', 'chkTemps', 'chkAmbient', 'offX', 'offY'].forEach(id => {
+  document.getElementById(id).addEventListener('change', () => {
+    if (frames[curIdx]) { showFrame(curIdx); ensureOverspeedLoop(); }
+  });
+});
+
+document.getElementById('btnPlay').onclick = () => {
+  playing = !playing;
+  document.getElementById('btnPlay').textContent = playing ? '⏸ 暂停' : '▶ 播放 (4x)';
+  if (playing) {
+    timer = setInterval(() => {
+      if (curIdx >= frames.length - 1) showFrame(0);
+      else showFrame(curIdx + 1);
+    }, 250);
+  } else {
+    clearInterval(timer);
+  }
+};
+
+loadSession('s9', 1556);
+</script>
+</body>
+</html>

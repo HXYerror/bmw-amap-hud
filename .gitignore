@@ -1,0 +1,49 @@
+# macOS & Editor metadata
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*~
+
+# CRITICAL: Vehicle VIN folders, SSH keys, Coding & VO/FA Backups (NEVER commit!)
+WBA*/
+WBS*/
+WBY*/
+LBV*/
+*VIN*/
+id_rsa*
+*.pem
+*.ppk
+*.key
+*.pub
+*.ncd
+FA*.xml
+*backup*.xml
+connect.txt
+fingerprints.txt
+
+# Real-world driving captures, datasets, and local inspection workspaces
+dataset/
+captures/
+offline-packages/
+amap-hud/inspect_*/
+
+# Local ad-hoc debug probes & compiled Mach-O scratch binaries
+amap-hud/tools/
+
+# Local frame-level benchmark / QA JSON outputs & image sheets (contain session frames/notes)
+amap-hud/bench/perception_*.json
+amap-hud/bench/eval_results.json
+amap-hud/bench/samples/
+amap-hud/qa_blind/sheets/
+amap-hud/qa_blind/*.json
+amap-hud/qa_blind/export_actual_predictions
+
+# Generated mgu-store release bundles & build artifacts
+store-packages/dist/
+__pycache__/
+*.py[cod]
+*.o
+*.out
+*.dSYM/
