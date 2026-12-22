@@ -37,6 +37,7 @@ amap-hud/bench/perception_*.json
 amap-hud/bench/eval_results.json
 amap-hud/bench/samples/
 amap-hud/qa_blind/sheets/
+amap-hud/qa_blind/sheets_*/
 amap-hud/qa_blind/*.json
 amap-hud/qa_blind/export_actual_predictions
 

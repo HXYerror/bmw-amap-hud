@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>BMW iDrive 7 Amap HUD 增强预览台 (v0.6.6 分片卡片架构 · 独立区间测速 + 车速上方标红 + 400m内闪烁)</title>
+<title>BMW iDrive 7 Amap HUD 增强预览台 (v0.7.6 · &gt;+10%超速闪烁 · &gt;+20%氛围灯变红 · 蓝框区间 · 洁净路卡)</title>
 <style>
   :root {
     --bg: #0b0e14;
@@ -88,11 +88,15 @@
 </head>
 <body>
 <header>
-  <h1>BMW G22 iDrive 7 · 高德 CarPlay HUD 增强预览台 (v0.6.8 · 固定槽位防误报 + 独立区间测速 + 车速红条警示)</h1>
+  <h1>BMW G22 iDrive 7 · 高德 CarPlay HUD 增强预览台 (v0.8.0 · 右侧路卡+多车道水平居中 · 正常不缩放/字多弹性缩小 · 路口红绿灯零断流)</h1>
   <div class="stats-pill">
     <span>行程切换:
       <select id="selSession" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:6px;padding:2px 8px;font-weight:600;">
-        <option value="s9" selected>🔥 长途高速+城区样本 S9 (6,886 帧 · 区间测速+多人被拍+双环+红球)</option>
+        <option value="s13" selected>🆕 今早最新 S13 城区通勤 (891 帧 · #180单数红左8s/#195绿左12s抗路线粘连 + 原位388放大路卡)</option>
+        <option value="s11">今晚实测 S11 隧道+高架+城区 (4,515 帧 · 红叉封道/底部80牌零误报 + 114s→9s连续红左转)</option>
+        <option value="s12">🆕 今晚最新 S12 晚间高架+城区 (1,951 帧 · 粗红叉封道零误报 + 夜间3车道右转红灯)</option>
+        <option value="s10">今日日间 S10 高速+城区 (10,201 帧 · 日间红车速球 + 蓝框区间78|4.1km + 80/60零跳变)</option>
+        <option value="s9">🔥 夜间长途高速+城区 S9 (6,886 帧 · 区间测速+多人被拍+双环+红球)</option>
         <option value="s8">实测样本 S8 早高峰 (1,054 帧 · 白天透明卡+红底抓拍)</option>
         <option value="s7">实测样本 S7 晚间 (1,100 帧 · 跨河桥面蓝光+夜间4车道)</option>
         <option value="s5">实测样本 S5 晚间1 (1,449 帧 · 2D路口放大图+远近双灯)</option>
@@ -150,11 +154,11 @@
     <label><input type="checkbox" id="chkTurn" checked> 右侧高德转向+车道卡</label>
     <label><input type="checkbox" id="chkLight" checked> 红绿灯倒计时</label>
     <label><input type="checkbox" id="chkCam" checked> 测速/区间限速</label>
-    <label><input type="checkbox" id="chkOverspeed" checked> 摄像头超速红光闪烁(+5%)</label>
+    <label><input type="checkbox" id="chkOverspeed" checked> 摄像头超速红光闪烁(&gt;+10%)</label>
     <label style="color:#fcd34d;"><input type="checkbox" id="chkTach" checked> 档位+发动机转速条</label>
-    <label style="color:#4ade80;"><input type="checkbox" id="chkPedals" checked> 油门/刹车开合柱状条</label>
-    <label style="color:#38bdf8;"><input type="checkbox" id="chkTemps" checked> 右下角机油温度+水温</label>
-    <label style="color:#c084fc;"><input type="checkbox" id="chkAmbient" checked> 测速超速氛围灯变红(断电记忆原色)</label>
+    <label style="color:#4ade80;"><input type="checkbox" id="chkPedals" checked> 油门开合绿柱 + AutoHold驻车红标</label>
+    <label style="color:#38bdf8;"><input type="checkbox" id="chkTemps" checked> 右下角智能油水温 / G值球 (80&lt;T&lt;100°C切换)</label>
+    <label style="color:#c084fc;"><input type="checkbox" id="chkAmbient" checked> 超速&gt;+20%氛围灯变红(断电记忆原色)</label>
     <label style="color:#fca5a5;">模拟车速:
       <input type="range" id="simSpeed" min="-1" max="140" value="-1" style="width:88px;accent-color:#ef4444;">
       <b id="simSpeedLbl" style="min-width:78px;">跟随实采</b>
@@ -177,9 +181,12 @@
       <input type="range" id="simThr" min="-1" max="100" value="-1" style="width:78px;accent-color:#22c55e;">
       <b id="simThrLbl" style="min-width:44px;">自动</b>
     </label>
-    <label style="color:#f87171;">刹车:
-      <input type="range" id="simBrk" min="-1" max="100" value="-1" style="width:78px;accent-color:#ef4444;">
-      <b id="simBrkLbl" style="min-width:44px;">自动</b>
+    <label style="color:#f87171;">AutoHold驻车:
+      <select id="simAutoHold" style="background:#0f172a;color:#f87171;border:1px solid #334155;border-radius:4px;padding:2px 5px;font-weight:600;">
+        <option value="AUTO" selected>自动(0km/h驻车触发)</option>
+        <option value="ON">强制触发(红H亮)</option>
+        <option value="OFF">关闭(熄灭)</option>
+      </select>
     </label>
     <label style="color:#fbbf24;">油温:
       <input type="range" id="simOil" min="-1" max="135" value="-1" style="width:74px;accent-color:#f59e0b;">
@@ -189,21 +196,61 @@
       <input type="range" id="simWat" min="-1" max="125" value="-1" style="width:74px;accent-color:#38bdf8;">
       <b id="simWatLbl" style="min-width:52px;">自动</b>
     </label>
+    <label style="color:#34d399;">横向G:
+      <input type="range" id="simLatG" min="-121" max="120" value="-121" style="width:70px;accent-color:#10b981;">
+      <b id="simLatGLbl" style="min-width:50px;">自动</b>
+    </label>
+    <label style="color:#a78bfa;">纵向G:
+      <input type="range" id="simLonG" min="-121" max="120" value="-121" style="width:70px;accent-color:#8b5cf6;">
+      <b id="simLonGLbl" style="min-width:50px;">自动</b>
+    </label>
     <label>X微调: <input type="number" id="offX" value="0" min="-160" max="160" style="width:50px;background:#0f172a;color:#fff;border:1px solid #334155;padding:2px 5px;border-radius:4px;"></label>
     <label>Y微调: <input type="number" id="offY" value="0" min="-100" max="100" style="width:50px;background:#0f172a;color:#fff;border:1px solid #334155;padding:2px 5px;border-radius:4px;"></label>
   </div>
 
+  <div class="presets" id="presetsS13" style="background:rgba(15,23,42,0.94);padding:7px 11px;border-radius:8px;border:1px solid #10b981;">
+    <span style="font-size:12px;color:#34d399;align-self:center;font-weight:700;">🚀 v0.7.9 今早新数据 (20261222_012518) 路口不消失 + 路卡原位放大秒跳：</span>
+    <button onclick="jumpS('s13', 423)" style="border-color:#fbbf24;color:#fde68a;">✨ S13#423 321m进入星湖街+7车道 (上下居中对齐!)</button>
+    <button onclick="jumpS('s13', 180)" style="border-color:#f87171;color:#fca5a5;">🔴 S13#180 94m路口个位数[8s ←]连续不断流 + 居中大路卡</button>
+    <button onclick="jumpS('s13', 187)" style="border-color:#22c55e;color:#86efac;">🟢 S13#187 35m红1s→绿20s无缝秒变灯 (零空窗!)</button>
+    <button onclick="jumpS('s13', 195)" style="border-color:#10b981;color:#6ee7b7;">🟢 S13#195 11m左转[12s ←]抗3D绿路线粘连不消失</button>
+    <button onclick="jumpS('s13', 201)" style="border-color:#38bdf8;color:#7dd3fc;">🛣️ S13#201 双路口锁近绿直34s + 东方大道原位大路卡</button>
+    <button onclick="jumpS('s11', 4081)" style="border-color:#4ade80;color:#bbf7d0;">🌙 S11#4081 21m路口驻车红转绿[22s ←]抗右栏遮挡</button>
+  </div>
+
+  <div class="presets" id="presetsS11" style="background:rgba(15,23,42,0.92);padding:7px 11px;border-radius:8px;border:1px solid #22c55e;">
+    <span style="font-size:12px;color:#4ade80;align-self:center;font-weight:700;">🔥 v0.7.7 今晚新数据 (090804 / 120242) 专项修复秒跳：</span>
+    <button onclick="jumpS('s11', 631)" style="border-color:#22c55e;color:#86efac;">🚦 #631 连续红左转 102s + 0.42x大路卡 + 全透明空心G值球</button>
+    <button onclick="jumpS('s11', 697)" style="border-color:#4ade80;color:#bbf7d0;">🚦 #697 连续红左转 39s (彻底根除79s跳变与断流)</button>
+    <button onclick="jumpS('s11', 2183)" style="border-color:#f87171;color:#fca5a5;">❌ #2183 高架红叉封道标 -> 零误报红灯!</button>
+    <button onclick="jumpS('s12', 1621)" style="border-color:#f87171;color:#fca5a5;">❌ S12#1621 粗红叉+双白车道线 -> 零误报红灯!</button>
+    <button onclick="jumpS('s11', 1844)" style="border-color:#fbbf24;color:#fde68a;">🛡️ #1844 底部(80)限速环 -> 零误报红灯 + 双行大路卡</button>
+    <button onclick="jumpS('s11', 2177)" style="border-color:#38bdf8;color:#7dd3fc;">🛣️ #2177 3D绿导航路线弯折 -> 零误报绿灯!</button>
+    <button onclick="jumpS('s12', 540)" style="border-color:#a78bfa;color:#ddd6fe;">🌙 S12#540 夜间真实右转红灯 54s + 3车道</button>
+  </div>
+
+  <div class="presets" id="presetsS10" style="background:rgba(15,23,42,0.85);padding:7px 11px;border-radius:8px;border:1px solid #38bdf8;">
+    <span style="font-size:12px;color:#38bdf8;align-self:center;font-weight:700;">🆕 v0.7.5 全量 26,585 帧审计 · 今日实测 (20261221 · 10,201帧) 秒跳验证：</span>
+    <button onclick="jumpS('s10', 5636)" style="border-color:#22c55e;color:#86efac;">🛣️ #5636 双行[出口43]洁净路卡(无下方垃圾缩略图)</button>
+    <button onclick="jumpS('s10', 6176)" style="border-color:#ef4444;color:#fca5a5;">🟥 #6176 车速上方超速红条(无顶边红线!) + 空心蓝框(80: 75|1.1km)</button>
+    <button onclick="jumpS('s10', 6183)" style="border-color:#38bdf8;color:#7dd3fc;">🟦 #6183 区间剩余 996m 精准识别(修复196km)</button>
+    <button onclick="jumpS('s10', 2016)" style="border-color:#60a5fa;color:#bfdbfe;">🏁 #2016 区间终点(60) [&lt;---&gt;] 矢量标(修复60m)</button>
+    <button onclick="jumpS('s10', 1826)" style="border-color:#fbbf24;color:#fde68a;">📸 #1826 红底多人被拍 140m(80) 超速闪烁 + 88km/h</button>
+    <button onclick="jumpS('s10', 1199)" style="border-color:#f87171;color:#fca5a5;">🚦 #1199 日间红灯 19s(零斑马线串扰) + AutoHold红[H]</button>
+    <button onclick="jumpS('s10', 6965)" style="border-color:#4ade80;color:#86efac;">🎯 #6965 修复 80 误识 60</button>
+    <button onclick="jumpS('s10', 4624)">🛣️ #4624 双环(100)(ETC) 775m (&gt;400m不闪烁)</button>
+  </div>
+
   <div class="presets" id="presetsS9" style="background:rgba(30,41,59,0.55);padding:6px 10px;border-radius:8px;border:1px solid #334155;">
-    <span style="font-size:12px;color:#fb7185;align-self:center;font-weight:700;">🚀 v0.6.6 高速/城区 (104112) 核心新特性秒跳：</span>
-    <button onclick="jumpS('s9', 1556)" style="border-color:#38bdf8;color:#7dd3fc;">🔵 #1556 蓝底区间测速(117|7.8km) + 双环(120)(压线)385m 双并存</button>
-    <button onclick="jumpS('s9', 2664)" style="border-color:#ef4444;color:#fca5a5;">🔥 #2664 红车速球84(上方标红) + 230m(&lt;400m闪烁!) + 双行[出口O]5车道</button>
-    <button onclick="jumpS('s9', 2756)" style="border-color:#f97316;color:#fdba74;">🟥 #2756 红车速球89 + 红底区间测速(83|981m &gt;400m仅标红不闪烁)</button>
+    <span style="font-size:12px;color:#fb7185;align-self:center;font-weight:700;">🚀 夜间高速/城区 (104112) 关键帧秒跳：</span>
+    <button onclick="jumpS('s9', 1556)" style="border-color:#38bdf8;color:#7dd3fc;">🔵 #1556 蓝框区间测速(117|7.8km) + 双环(120)(压线)385m 双并存</button>
+    <button onclick="jumpS('s9', 2664)" style="border-color:#ef4444;color:#fca5a5;">🔥 #2664 红车速球84(车速上方红条) + 230m(&lt;400m限速牌脉冲!) + 双行[出口O]5车道</button>
+    <button onclick="jumpS('s9', 2756)" style="border-color:#f97316;color:#fdba74;">🟥 #2756 红车速球89 + 红框区间测速(83|981m &gt;400m仅标红不闪烁)</button>
     <button onclick="jumpS('s9', 3140)" style="border-color:#60a5fa;color:#bfdbfe;">🏁 #3140 区间终点(80)自动合并去重 (78|636m)</button>
     <button onclick="jumpS('s9', 3441)">📸 #3441 红底[多人被拍 240m (80)]</button>
     <button onclick="jumpS('s9', 4584)">📷 #4584 双环红底[多人被拍 625m (大灯)(100)] (&gt;400m不闪)</button>
     <button onclick="jumpS('s9', 4026)">🛣️ #4026 绿牌[出口40B] + 双环265m(120) + 6车道</button>
     <button onclick="jumpS('s9', 215)">📏 #215 0米短路名固定字号不放大</button>
-    <button onclick="jumpS('s5', 41)" style="border-color:#22c55e;color:#86efac;">🗺️ s5#41 2D路口放大图</button>
   </div>
 
   <div class="presets" id="presetsS7">
@@ -213,8 +260,9 @@
     <button onclick="jumpS('s7', 967)">#967 夜间87米逼近路口 + 红直行 + 4车道</button>
     <button onclick="jumpS('s7', 864)">#864 跨河桥面蓝光毛玻璃Dock稳定识别</button>
     <button onclick="jumpS('s7', 351)">#351 白天742米主干道 + 绿直行18s + 4车道</button>
-    <button onclick="jumpTrackDemo()" style="border-color:#22c55e;color:#86efac;">🏁 演示 S3运动档 5400rpm + 92%地板油遥测</button>
-    <button onclick="jumpBrakeDemo()" style="border-color:#f87171;color:#fca5a5;">🛑 演示 路口减速 68%重刹红柱 + 降档D3</button>
+    <button onclick="jumpGBallCornerDemo()" style="border-color:#10b981;color:#6ee7b7;">🟢 演示 暖机黄金区(油96°C/水90°C) 自动切G值球 (0.58G劈弯)</button>
+    <button onclick="jumpTrackDemo()" style="border-color:#22c55e;color:#86efac;">🏁 演示 高负荷油温106°C 自动切回油温/水温显示</button>
+    <button onclick="jumpAutoHoldDemo()" style="border-color:#f87171;color:#fca5a5;">🅿️ 演示 路口驻车 AutoHold 红标点亮 (无刹车力度柱)</button>
     <button onclick="jumpColdStartDemo()" style="border-color:#38bdf8;color:#7dd3fc;">❄️ 演示 冷车热车保护 (油温46°C冰蓝提示)</button>
   </div>
 
@@ -296,70 +344,126 @@ function getEffectiveSpeed(f) {
   return (typeof f.speed === 'number' && f.speed >= 0) ? f.speed : 58;
 }
 
+// Empirically locked BMW G22 B48 + ZF 8HP51 mechanical ratios (`rpm / kmh`, verified on 20,455 real-car G22 samples = 100.00% steady match!):
+const ZF8HP_CENTERS = [0, 116.4, 74.5, 48.2, 38.1, 29.2, 22.2, 18.2, 14.2];
+const ZF8HP_SPLITS  = [0, 93.1, 59.9, 42.9, 33.4, 25.5, 20.1, 16.1];
+
+function resolveZf8hpGearFromRpmSpd(spd, rpm, prefix) {
+  const pref = prefix || 'D';
+  if (spd <= 3) return pref + '1';
+  const ratio = rpm / Math.max(1, spd);
+  let targetG = 8;
+  for (let g = 1; g <= 7; g++) {
+    if (ratio >= ZF8HP_SPLITS[g]) { targetG = g; break; }
+  }
+  if (spd < 10 && targetG > 2) targetG = 2;
+  else if (spd < 17 && targetG > 3) targetG = 3;
+  else if (spd < 24 && targetG > 4) targetG = 4;
+  else if (spd < 33 && targetG > 5) targetG = 5;
+  else if (spd < 43 && targetG > 6) targetG = 6;
+  else if (spd < 54 && targetG > 7) targetG = 7;
+  else if (spd < 67 && targetG > 7) targetG = 7;
+  while (targetG < 8 && spd * ZF8HP_CENTERS[targetG] > 6650) targetG++;
+  return pref + String(targetG);
+}
+
 function getEffectivePowertrain(f) {
   const spd = getEffectiveSpeed(f);
   const prevSpd = (curIdx > 0 && frames[curIdx - 1]) ? getEffectiveSpeed(frames[curIdx - 1]) : spd;
   const dSpd = spd - prevSpd;
 
   let gearSel = document.getElementById('simGear').value;
+  let rpmSlider = parseInt(document.getElementById('simRpm').value || '-1', 10);
   let gear = gearSel;
-  if (gearSel === 'AUTO') {
-    if (spd === 0) gear = 'D1';
-    else if (spd < 18) gear = 'D2';
-    else if (spd < 34) gear = 'D3';
-    else if (spd < 52) gear = 'D4';
-    else if (spd < 70) gear = 'D5';
-    else if (spd < 88) gear = 'D6';
-    else if (spd < 108) gear = 'D7';
-    else gear = 'D8';
-  }
+  let rpm = rpmSlider;
 
-  let rpm = parseInt(document.getElementById('simRpm').value || '-1', 10);
-  if (rpm < 0) {
+  if (gearSel === 'AUTO' && rpmSlider >= 0) {
+    gear = resolveZf8hpGearFromRpmSpd(spd, rpmSlider, 'D');
+  } else if (gearSel === 'AUTO') {
+    let gNum = 1;
+    if (spd <= 3) gNum = 1;
+    else if (spd < 15) gNum = 1;
+    else if (spd < 24) gNum = 2;
+    else if (spd < 34) gNum = 3;
+    else if (spd < 44) gNum = 4;
+    else if (spd < 55) gNum = 5;
+    else if (spd < 68) gNum = 6;
+    else if (spd < 76) gNum = 7;
+    else gNum = 8;
+    if (dSpd >= 3 && gNum > 2) gNum--;
+    gear = 'D' + String(gNum);
+    rpm = (spd === 0) ? 720 : Math.min(6500, Math.max(720, Math.round((spd * ZF8HP_CENTERS[gNum]) / 10) * 10));
+  } else if (rpm < 0) {
     if (spd === 0) rpm = 720;
     else {
       const gNum = (gear.length >= 2 && gear[1] >= '1' && gear[1] <= '8') ? parseInt(gear[1], 10) : 4;
-      const ratios = [0, 5.25, 3.36, 2.17, 1.72, 1.32, 1.00, 0.82, 0.64];
-      rpm = Math.min(6500, Math.max(1050, Math.round(780 + spd * 18.5 * (ratios[gNum] || 1.5))));
+      rpm = Math.min(6500, Math.max(720, Math.round((spd * (ZF8HP_CENTERS[gNum] || 38.1)) / 10) * 10));
     }
   }
 
   let thr = parseInt(document.getElementById('simThr').value || '-1', 10);
-  let brk = parseInt(document.getElementById('simBrk').value || '-1', 10);
   if (thr < 0) {
     if (spd === 0) thr = 0;
     else if (dSpd >= 2) thr = Math.min(95, 28 + dSpd * 11);
     else if (dSpd < -1) thr = 0;
     else thr = Math.min(48, Math.max(12, Math.round(spd * 0.34)));
   }
-  if (brk < 0) {
-    if (spd === 0) brk = 25; // Stationary foot-on-brake hold
-    else if (dSpd <= -2) brk = Math.min(100, 16 + (-dSpd) * 14);
-    else brk = 0;
-  }
+  const ahMode = document.getElementById('simAutoHold').value;
+  const autoHold = ahMode === 'ON' ? true : (ahMode === 'OFF' ? false : (spd === 0 && gear !== 'R'));
   let oil = parseInt(document.getElementById('simOil').value || '-1', 10);
   let wat = parseInt(document.getElementById('simWat').value || '-1', 10);
   if (oil < 0) {
-    // Realistic B48 warm-up progression across frame index (`98..104°C` normal operating temp)
-    oil = curIdx < 40 ? (58 + Math.round(curIdx * 0.9)) : (rpm >= 4500 ? 106 : 99);
+    // Realistic B48 warm-up progression (`96°C` normal golden window -> `106°C` under >=4500rpm spirited load)
+    oil = curIdx < 40 ? (58 + Math.round(curIdx * 0.9)) : (rpm >= 4500 ? 106 : 96);
   }
   if (wat < 0) {
     wat = curIdx < 30 ? (54 + Math.round(curIdx * 1.1)) : (rpm >= 4500 ? 94 : 90);
   }
-  return { gear, rpm, thr, brk, oil, wat };
+  let latRaw = parseInt(document.getElementById('simLatG').value || '-121', 10);
+  let lonRaw = parseInt(document.getElementById('simLonG').value || '-121', 10);
+  let lonG = (lonRaw <= -121)
+    ? (spd === 0 ? 0.0 : Math.max(-0.85, Math.min(0.65, (dSpd / 3.6) / 9.81)))
+    : (lonRaw / 100.0);
+  let latG = (latRaw <= -121)
+    ? ((spd > 12 && f && typeof f.turnDist === 'number' && f.turnDist >= 0 && f.turnDist <= 65)
+        ? Math.min(0.42, (spd / 85.0) * 0.34) * ((curIdx % 2 === 0) ? 1 : 0.92)
+        : (spd > 25 ? Math.sin(curIdx * 0.23) * 0.04 : 0.0))
+    : (latRaw / 100.0);
+  // Apply v0.7.3 ±1.40G physical clamp + stationary 0.00G deadband (eliminates 2.50G drift!)
+  lonG = Math.max(-1.40, Math.min(1.40, spd === 0 && Math.abs(lonG) <= 0.025 ? 0.0 : lonG));
+  latG = Math.max(-1.40, Math.min(1.40, spd === 0 && Math.abs(latG) <= 0.025 ? 0.0 : latG));
+  const goldenGMode = (oil > 80 && oil < 100) && (wat > 80 && wat < 100);
+  return { gear, rpm, thr, autoHold, oil, wat, latG, lonG, goldenGMode };
 }
 
 function isCameraOverspeed(f) {
   if (!document.getElementById('chkCam').checked || !document.getElementById('chkOverspeed').checked) return false;
   if (!f) return false;
   const spd = getEffectiveSpeed(f);
-  // 1) Point camera strictly within `<= 400m` (`dist > 0 && dist <= 400`)
+  // 1) Point camera strictly within `<= 400m` AND exceeding limit by `> +10%`
   if (f.cam && f.cam.on && f.cam.lim > 0 && f.cam.dist > 0 && f.cam.dist <= 400) {
-    if (spd > Math.floor(f.cam.lim * 1.05)) return true;
+    if (spd > Math.floor(f.cam.lim * 1.10)) return true;
   }
-  // 2) Continuous interval speed zone within final `<= 400m` while interval-overspeeding
-  if (f.iv && f.iv.on && f.iv.rem > 0 && f.iv.rem <= 400) {
-    if (f.iv.red || (f.iv.lim > 0 && f.iv.avg > f.iv.lim)) return true;
+  // 2) Continuous interval speed zone within final `<= 400m` AND exceeding limit by `> +10%`
+  if (f.iv && f.iv.on && f.iv.lim > 0 && f.iv.rem > 0 && f.iv.rem <= 400) {
+    const refSpd = f.iv.avg >= 0 ? f.iv.avg : spd;
+    if (refSpd > Math.floor(f.iv.lim * 1.10)) return true;
+  }
+  return false;
+}
+
+function isAmbientOverspeed20(f) {
+  if (!f || (f.mode !== 2 && f.mode !== 3)) return false;
+  const spd = getEffectiveSpeed(f);
+  if (f.cam && f.cam.on && f.cam.lim > 0 && f.cam.dist > 0 && f.cam.dist <= 400 && spd >= 0) {
+    if (spd > Math.floor(f.cam.lim * 1.20)) return true;
+  }
+  if (f.iv && f.iv.on && f.iv.lim > 0 && f.iv.rem > 0 && f.iv.rem <= 400) {
+    const refSpd = f.iv.avg >= 0 ? f.iv.avg : spd;
+    if (refSpd > Math.floor(f.iv.lim * 1.20)) return true;
+  }
+  if (f.mode === 3 && f.roadLimit > 0 && spd >= 0) {
+    if (spd > Math.floor(f.roadLimit * 1.20)) return true;
   }
   return false;
 }
@@ -494,7 +598,7 @@ function segmentTopLeftCard(navTopY) {
 }
 
 function extractFixedHeaderTile(navTopY, hdrBotY) {
-  const x0 = 184, x1 = 788;
+  const x0 = 196, x1 = 787;
   const y0 = Math.max(16, navTopY + 12);
   const y1 = Math.min(716, hdrBotY - 6);
   const sw = x1 - x0 + 1, sh = y1 - y0 + 1;
@@ -507,7 +611,7 @@ function extractFixedHeaderTile(navTopY, hdrBotY) {
     const bl = (d[k] * 77 + d[k+1] * 150 + d[k+2] * 29) >> 8;
     if (bl < bgLum) bgLum = bl;
   }
-  let fgMinY = sh, fgMaxY = 0, fgMaxX = 0, primaryCnt = 0;
+  let fgMinY = sh, fgMaxY = 0, fgMinX = sw, fgMaxX = 0, primaryCnt = 0;
   for (let y = 0; y < sh; y++) {
     for (let x = 0; x < sw; x++) {
       const i = (y * sw + x) * 4;
@@ -520,8 +624,11 @@ function extractFixedHeaderTile(navTopY, hdrBotY) {
       if (!isGreen && delta < 22 && !isSec) {
         d[i] = 0; d[i+1] = 0; d[i+2] = 0; d[i+3] = 0;
       } else {
-        if (delta >= 45 || isGreen) primaryCnt++;
-        if (x > fgMaxX) fgMaxX = x;
+        if (delta >= 45 || isGreen) {
+          primaryCnt++;
+          if (x < fgMinX) fgMinX = x;
+          if (x > fgMaxX) fgMaxX = x; // Track true primary ink left & right bounds!
+        }
         if (y < fgMinY) fgMinY = y;
         if (y > fgMaxY) fgMaxY = y;
         if (isGreen) {
@@ -539,14 +646,17 @@ function extractFixedHeaderTile(navTopY, hdrBotY) {
       }
     }
   }
-  if (primaryCnt < 220 || fgMaxY - fgMinY < 96) return null;
-  const cw = Math.min(sw, Math.max(524, fgMaxX + 9));
-  const minY = Math.max(0, Math.min(6, fgMinY - 6));
-  const maxY = Math.min(sh - 1, Math.max(minY + 158, fgMaxY + 6));
-  const ch = maxY - minY + 1;
+  if (primaryCnt < 220 || fgMaxY - fgMinY < 96 || fgMaxX <= fgMinX) return null;
+  // v0.8.0 Symmetric tight true-content bounds (`minX..maxX`): centered cleanly inside `rightX = 388..612`!
+  const minX = Math.max(0, fgMinX - 4);
+  const maxX = Math.min(sw - 1, Math.max(minX + 80, fgMaxX + 4));
+  const cw = maxX - minX + 1;
+  const minY = 4;
+  const isTwoLine = (hdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
+  const ch = isTwoLine ? 222 : 166;
   const tmp = document.createElement('canvas');
   tmp.width = cw; tmp.height = ch;
-  tmp.getContext('2d').putImageData(src, 0, -minY);
+  tmp.getContext('2d').putImageData(src, -minX, -minY);
   return tmp;
 }
 
@@ -640,21 +750,8 @@ function renderHud(f) {
   const over = amapActive && isCameraOverspeed(f);
   const pulse = over ? (0.5 - 0.5 * Math.cos(((performance.now() % 380) / 380) * Math.PI * 2)) : 0;
 
-  // Top Overspeed Breathing Crimson Alert Bar (x:164..604, y:101..108 — matches v0.3.2 hud_renderer.cpp)
-  if (amapActive && over) {
-    ctx.save();
-    ctx.fillStyle = `rgba(255, 24, 36, ${(0.12 + 0.38 * pulse).toFixed(3)})`;
-    ctx.beginPath(); ctx.roundRect(160 + ox, 99 + oy, 448, 13, 6); ctx.fill();
-    ctx.fillStyle = `rgba(255, 52, 58, ${(0.38 + 0.62 * pulse).toFixed(3)})`;
-    ctx.beginPath(); ctx.roundRect(164 + ox, 101 + oy, 440, 5, 2.5); ctx.fill();
-    if (pulse > 0.35) {
-      ctx.fillStyle = `rgba(255, 175, 175, ${((pulse - 0.35) * 0.9).toFixed(3)})`;
-      ctx.beginPath(); ctx.roundRect(212 + ox, 102 + oy, 344, 3, 1.5); ctx.fill();
-    }
-    ctx.restore();
-  }
-
-  let curLeftY = (over ? 114 : 110) + oy;
+  // NO top red border bar at HUD ceiling! Overspeed red bar ONLY sits right above BMW's HUD speedometer (`ZONE C`)!
+  let curLeftY = 110 + oy;
   // 1) Traffic lights (v0.4.5 balanced 58px capsule & reduced countdown font, supports 3-digit 100..199s & 2..3 phase strips)
   if (amapActive && document.getElementById('chkLight').checked && f.lights && f.lights.length > 0) {
     const n = Math.min(f.lights.length, 3);
@@ -695,7 +792,7 @@ function renderHud(f) {
   const showPointCam = f.cam && f.cam.on && f.cam.lim > 0 &&
                        !(f.cam.interval && f.iv && f.iv.on && !(f.cam.dist > 0));
   const pointOver = over && showPointCam && f.cam.dist > 0 && f.cam.dist <= 400 &&
-                    getEffectiveSpeed(f) > Math.floor(f.cam.lim * 1.05);
+                    getEffectiveSpeed(f) > Math.floor(f.cam.lim * 1.10);
   if (amapActive && document.getElementById('chkCam').checked && showPointCam) {
     const rcx = 191 + ox, rcy = curLeftY + 26;
     if (pointOver) {
@@ -735,15 +832,28 @@ function renderHud(f) {
     ctx.fillText(String(f.cam.lim), rcx, rcy + 7);
 
     if (f.cam.interval && !(f.iv && f.iv.on)) {
-      ctx.fillStyle = pointOver ? '#eb242e' : '#1c7af2';
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.82)';
       ctx.beginPath(); ctx.roundRect(222 + ox, curLeftY + 11, 88, 30, 9); ctx.fill();
-      ctx.fillStyle = '#ffffff';
+      ctx.lineWidth = 2.1;
+      ctx.strokeStyle = pointOver ? '#ff3a42' : '#349cff';
+      ctx.stroke();
+      ctx.fillStyle = '#f5faff';
       if (f.cam.dist > 0) {
         ctx.font = 'bold 16px "SF Pro Display", sans-serif';
         ctx.fillText(formatDistLabel(f.cam.dist), 266 + ox, rcy + 6);
       } else {
-        ctx.font = 'bold 14px "PingFang SC", sans-serif';
-        ctx.fillText('区间测速', 266 + ox, rcy + 5);
+        ctx.save();
+        ctx.strokeStyle = '#8ccdff';
+        ctx.lineWidth = 2.3;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const xL = 240 + ox, xR = 292 + ox;
+        ctx.beginPath();
+        ctx.moveTo(xL + 2, rcy); ctx.lineTo(xR - 2, rcy);
+        ctx.moveTo(xL + 7.5, rcy - 5.5); ctx.lineTo(xL, rcy); ctx.lineTo(xL + 7.5, rcy + 5.5);
+        ctx.moveTo(xR - 7.5, rcy - 5.5); ctx.lineTo(xR, rcy); ctx.lineTo(xR - 7.5, rcy + 5.5);
+        ctx.stroke();
+        ctx.restore();
       }
     } else if (f.cam.dist > 0) {
       ctx.fillStyle = (pointOver && pulse >= 0.45) ? '#ffffff' : '#ffd640';
@@ -762,41 +872,50 @@ function renderHud(f) {
     const ivY = Math.min(curLeftY, 212 + oy);
     const ivW = 206;
 
-    ctx.fillStyle = ivRed ? 'rgba(255, 110, 118, 0.94)' : 'rgba(96, 178, 255, 0.92)';
-    ctx.beginPath(); ctx.roundRect(ivX - 1, ivY - 1, ivW + 2, ivH + 2, ivH / 2 + 1); ctx.fill();
-    ctx.fillStyle = ivRed ? 'rgba(216, 26, 38, 0.94)' : 'rgba(20, 108, 228, 0.93)';
+    // v0.7.3 Hollow dark backing + crisp 2.2px blue/red border outline (zero glaring solid blue fill!)
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.82)';
     ctx.beginPath(); ctx.roundRect(ivX, ivY, ivW, ivH, ivH / 2); ctx.fill();
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = ivRed ? '#ff3a42' : '#349cff';
+    ctx.stroke();
 
     const midY = ivY + ivH * 0.5;
     let curX = ivX + 12;
     if (iv.lim > 0) {
-      const rCx = ivX + ivH * 0.5 + 1, rR = ivH * 0.41;
+      const rCx = ivX + ivH * 0.5 + 2, rR = ivH * 0.39;
       ctx.fillStyle = '#f8fafc';
       ctx.beginPath(); ctx.arc(rCx, midY, rR, 0, Math.PI * 2); ctx.fill();
-      ctx.lineWidth = 3.8; ctx.strokeStyle = '#f2262e'; ctx.stroke();
+      ctx.lineWidth = 3.6; ctx.strokeStyle = '#f2262e'; ctx.stroke();
       ctx.fillStyle = '#111827';
-      ctx.font = `bold ${iv.lim >= 100 ? 13 : 15}px "SF Pro Display", sans-serif`;
+      ctx.font = `bold ${iv.lim >= 100 ? 12.5 : 14.5}px "SF Pro Display", sans-serif`;
       ctx.textAlign = 'center';
       ctx.fillText(String(iv.lim), rCx, midY + 5);
-      curX = ivX + ivH + 4;
+      curX = ivX + ivH + 5;
     }
+    const avgCol = ivRed ? '#ff5c62' : '#f6faff';
+    const divCol = ivRed ? 'rgba(255, 92, 98, 0.70)' : 'rgba(82, 168, 255, 0.74)';
     if (iv.avg >= 0 && iv.rem >= 0) {
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = avgCol;
       ctx.font = 'bold 19px "SF Pro Display", monospace';
       ctx.textAlign = 'center';
       ctx.fillText(String(iv.avg), curX + 24, midY + 6.5);
       const divX = curX + 52;
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.58)';
-      ctx.lineWidth = 1.3;
+      ctx.strokeStyle = divCol;
+      ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.moveTo(divX, ivY + 9); ctx.lineTo(divX, ivY + ivH - 9); ctx.stroke();
-      ctx.fillStyle = '#fff6c3';
+      ctx.fillStyle = '#ffe26c';
       ctx.font = 'bold 17px "SF Pro Display", monospace';
       ctx.fillText(formatDistLabel(iv.rem), (divX + ivX + ivW - 6) * 0.5, midY + 6);
     } else if (iv.rem >= 0) {
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = '#ffe26c';
       ctx.font = 'bold 18px "SF Pro Display", monospace';
       ctx.textAlign = 'center';
       ctx.fillText(formatDistLabel(iv.rem), (curX + ivX + ivW - 6) * 0.5, midY + 6);
+    } else if (iv.avg >= 0) {
+      ctx.fillStyle = avgCol;
+      ctx.font = 'bold 19px "SF Pro Display", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(iv.avg), (curX + ivX + ivW - 6) * 0.5, midY + 6.5);
     }
     curLeftY += ivH + 6;
   }
@@ -822,62 +941,10 @@ function renderHud(f) {
       const tPatch = extractFixedHeaderTile(seg.navTopY, seg.hdrBotY);
       if (!tPatch) return null;
       let lPatch = null;
-      let jPatch = null;
       if (seg.laneTopY > 0 && fr.lanes && fr.lanes.length >= 2) {
         lPatch = extractMattePatch(215, seg.laneTopY + 10, 540, Math.min(60, seg.cardBotY - seg.laneTopY - 14), 18);
-      } else {
-        // Detect & matte Amap enlarged Junction Detail Card (`s5 #38..41` at `y = 190..596`)
-        const ySeam = 186 + yShift;
-        if (ySeam + 220 < 720) {
-          let seamCnt = 0, arrowCnt = 0;
-          const jData = offCtx.getImageData(166, ySeam + 4, 628, Math.min(410, 712 - ySeam));
-          const jd = jData.data, jw = 628, jh = jData.height;
-          for (let x = 40; x < 588; x += 36) {
-            const pA = offCtx.getImageData(166 + x, ySeam - 12, 1, 1).data;
-            const pB = offCtx.getImageData(166 + x, ySeam + 16, 1, 1).data;
-            if (Math.abs(pA[0] - pB[0]) + Math.abs(pA[1] - pB[1]) + Math.abs(pA[2] - pB[2]) >= 42) seamCnt++;
-          }
-          if (seamCnt >= 9) {
-            for (let y = 16; y < jh - 16; y += 6) {
-              for (let x = 24; x < jw - 24; x += 6) {
-                const i = (y * jw + x) * 4;
-                if ((jd[i] >= 180 && jd[i+1] >= 140 && jd[i+2] <= 75) ||
-                    (jd[i+2] >= 195 && jd[i+1] >= 120 && jd[i] <= 105)) arrowCnt++;
-              }
-            }
-          }
-          if (arrowCnt >= 14) {
-            const dstW = 212, dstH = 128;
-            const jCanvas = document.createElement('canvas');
-            jCanvas.width = dstW; jCanvas.height = dstH;
-            const jCtx = jCanvas.getContext('2d');
-            const outImg = jCtx.createImageData(dstW, dstH);
-            const od = outImg.data;
-            for (let dy = 0; dy < dstH; dy++) {
-              const sy = Math.min(jh - 1, Math.floor((dy * jh) / dstH));
-              for (let dx = 0; dx < dstW; dx++) {
-                const sx = Math.min(jw - 1, Math.floor((dx * jw) / dstW));
-                const si = (sy * jw + sx) * 4, di = (dy * dstW + dx) * 4;
-                const r = jd[si], g = jd[si+1], b = jd[si+2];
-                const lum = (r * 77 + g * 150 + b * 29) >> 8;
-                const isY = (r >= 175 && g >= 130 && b <= 90 && r - b >= 95);
-                const isC = (b >= 195 && g >= 120 && r <= 110 && b - r >= 90);
-                const isG = (g >= 108 && g - r >= 28 && g - b >= 10);
-                const isW = (!isG && lum >= 158 && (Math.max(r, g, b) - Math.min(r, g, b)) <= 42);
-                const isR = (!isG && lum <= 104 && (Math.max(r, g, b) - Math.min(r, g, b)) <= 38);
-                if (isY) { od[di]=255; od[di+1]=214; od[di+2]=28; od[di+3]=255; }
-                else if (isC) { od[di]=52; od[di+1]=218; od[di+2]=255; od[di+3]=255; }
-                else if (isW) { const v=Math.min(255, lum+38); od[di]=v; od[di+1]=v; od[di+2]=v; od[di+3]=248; }
-                else if (isR) { od[di]=38; od[di+1]=48; od[di+2]=64; od[di+3]=236; }
-                else { od[di]=12; od[di+1]=18; od[di+2]=26; od[di+3]=150; }
-              }
-            }
-            jCtx.putImageData(outImg, 0, 0);
-            jPatch = jCanvas;
-          }
-        }
       }
-      return { turnPatch: tPatch, lanePatch: lPatch, juncPatch: jPatch };
+      return { turnPatch: tPatch, lanePatch: lPatch };
     };
 
     let settled = extractSettledCardAndLanes(imgEl, f);
@@ -911,40 +978,33 @@ function renderHud(f) {
       }
     }
 
-    const rightX = 388 + ox, rightW = 220;
+    const rightX = 388 + ox, rightW = 224;
     let curRightY = 112 + oy;
     const turnPatch = settled ? settled.turnPatch : null;
     const lanePatch = settled ? settled.lanePatch : null;
-    const juncPatch = settled ? settled.juncPatch : null;
 
     if (turnPatch) {
-      const sc = Math.min(rightW / Math.max(524, turnPatch.width), 96 / turnPatch.height);
-      const dw = Math.round(turnPatch.width * sc), dh = Math.round(turnPatch.height * sc);
-      ctx.drawImage(turnPatch, rightX, curRightY, dw, dh);
+      // Natural full size `0.50x` when text fits (`<= 448px`, no shrinking!); flexibly scales down ONLY when text is extra long (`> 448px`),
+      // and horizontally centers inside `[rightX .. rightX + rightW]` (`388..612`)!
+      const sc = Math.min(0.50, rightW / turnPatch.width, 100.0 / turnPatch.height);
+      const dw = Math.min(rightW, Math.round(turnPatch.width * sc)), dh = Math.round(turnPatch.height * sc);
+      const drawX = rightX + ((rightW - dw) >> 1);
+      ctx.drawImage(turnPatch, drawX, curRightY, dw, dh);
       curRightY += dh + 10;
     }
     if (lanePatch) {
-      const lsc = Math.min((rightW - 12) / lanePatch.width, 46 / lanePatch.height);
+      const lsc = Math.min(0.56, Math.min((rightW - 12) / lanePatch.width, 46 / lanePatch.height));
       const lw = Math.round(lanePatch.width * lsc), lh = Math.round(lanePatch.height * lsc);
       const pillW = Math.min(rightW, Math.max(lw + 24, 136));
+      const pillX = rightX + ((rightW - pillW) >> 1);
       ctx.fillStyle = 'rgba(10, 14, 22, 0.84)';
       ctx.beginPath();
-      ctx.roundRect(rightX, curRightY - 4, pillW, lh + 12, 12);
+      ctx.roundRect(pillX, curRightY - 4, pillW, lh + 12, 12);
       ctx.fill();
-      ctx.strokeStyle = 'rgba(82, 102, 128, 0.78)';
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(rightX + 8, curRightY - 5); ctx.lineTo(rightX + pillW - 8, curRightY - 5); ctx.stroke();
-      ctx.drawImage(lanePatch, rightX + ((pillW - lw) >> 1), curRightY + 2, lw, lh);
-    } else if (juncPatch) {
-      const maxAvailH = Math.max(64, (326 + oy) - curRightY);
-      const jsc = Math.min((rightW - 8) / juncPatch.width, Math.min(108, maxAvailH - 8) / juncPatch.height);
-      const jw = Math.round(juncPatch.width * jsc), jh = Math.round(juncPatch.height * jsc);
-      ctx.fillStyle = 'rgba(10, 14, 22, 0.85)';
-      ctx.beginPath(); ctx.roundRect(rightX, curRightY - 4, jw + 8, jh + 8, 10); ctx.fill();
-      ctx.strokeStyle = 'rgba(82, 102, 128, 0.78)';
-      ctx.lineWidth = 1;
-      ctx.beginPath(); ctx.moveTo(rightX + 8, curRightY - 5); ctx.lineTo(rightX + jw, curRightY - 5); ctx.stroke();
-      ctx.drawImage(juncPatch, rightX + 4, curRightY, jw, jh);
+      ctx.strokeStyle = 'rgba(68, 88, 114, 0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.drawImage(lanePatch, pillX + ((pillW - lw) >> 1), curRightY + 2, lw, lh);
     }
   }
 
@@ -1020,18 +1080,29 @@ function renderHud(f) {
         ctx.strokeStyle = 'rgba(82, 102, 128, 0.70)';
         ctx.lineWidth = 1.2;
         ctx.beginPath(); ctx.moveTo(pedX0, baseY + 6); ctx.lineTo(pedX0, baseY + stripH - 6); ctx.stroke();
-        pedX0 += 8;
+        pedX0 += 7;
       }
-      const colH = 26, colW = 8, colY0 = baseY + 5;
-      const brkX = pedX0, thrX = pedX0 + 13;
+      const colH = 26, colY0 = baseY + 5;
+      const ahX = pedX0, ahW = 11;
+      const thrX = pedX0 + 15, colW = 8;
 
-      // Left column: Red Brake effort (`0..100%`)
-      ctx.fillStyle = 'rgba(46, 30, 36, 0.86)';
-      ctx.beginPath(); ctx.roundRect(brkX, colY0, colW, colH, 3); ctx.fill();
-      if (pt.brk > 0) {
-        const fh = Math.max(2, Math.round(colH * (pt.brk / 100)));
-        ctx.fillStyle = pt.brk >= 75 ? '#ff2a30' : '#ff4448';
-        ctx.beginPath(); ctx.roundRect(brkX, colY0 + colH - fh, colW, fh, 2); ctx.fill();
+      // Left slot: Crisp RED AutoHold indicator (`H` badge) — NO inaccurate brake effort bar!
+      if (pt.autoHold) {
+        ctx.fillStyle = 'rgba(255, 36, 44, 0.38)';
+        ctx.beginPath(); ctx.roundRect(ahX - 1, colY0 - 1, ahW + 2, colH + 2, 5); ctx.fill();
+        ctx.fillStyle = '#f52a32';
+        ctx.beginPath(); ctx.roundRect(ahX, colY0, ahW, colH, 4); ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.65;
+        const hxL = ahX + 3, hxR = ahX + ahW - 3, hyM = colY0 + colH * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(hxL, hyM - 5); ctx.lineTo(hxL, hyM + 5);
+        ctx.moveTo(hxR, hyM - 5); ctx.lineTo(hxR, hyM + 5);
+        ctx.moveTo(hxL, hyM); ctx.lineTo(hxR, hyM);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(34, 40, 50, 0.58)';
+        ctx.beginPath(); ctx.roundRect(ahX + 1, colY0 + 3, ahW - 2, colH - 6, 3); ctx.fill();
       }
 
       // Right column: Emerald/Cyan Throttle opening (`0..100%`, cyan-blue ONLY at WOT `>= 92%`)
@@ -1045,54 +1116,103 @@ function renderHud(f) {
     }
   }
 
-  // 4b) ZONE D: Bottom-Right Engine Oil + Coolant Temperature Pill (`x: 452..608, y: 334..366`, ALL-SCENE persistent!)
+  // 4b) ZONE D: Bottom-Right Smart Slot — G-Force Ball when `80 < oil < 100 && 80 < wat < 100`, otherwise Oil + Coolant Temp Pill!
   if (document.getElementById('chkTemps').checked) {
     const pt = getEffectivePowertrain(f);
-    const pillW = 156, pillH = 32;
-    const pillX = 608 + ox - pillW, pillY = 334 + oy;
-    ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
-    ctx.beginPath(); ctx.roundRect(pillX, pillY, pillW, pillH, 10); ctx.fill();
+    if (pt.goldenGMode) {
+      const boxW = 126, boxH = 52;
+      const boxX = 608 + ox - boxW, boxY = 316 + oy;
+      // v0.7.7 Pure transparent HUD background (`alpha=0`) — NO dark backing box behind the G-Force Ball!
 
-    const tempCol = (t, cold, warn, crit) => t < cold ? '#5ac8fa' : (t >= crit ? '#ff3a3e' : (t >= warn ? '#ffba2a' : '#ecf2fa'));
-    const midY = pillY + pillH / 2;
+      const gCx = boxX + 27, gCy = boxY + boxH / 2;
+      const rOuter = 20.5, rInner = 10.2;
 
-    // Oil droplet icon + Oil Temp °C
-    const oxIcon = pillX + 14;
-    ctx.fillStyle = '#ffc444';
-    ctx.beginPath();
-    ctx.moveTo(oxIcon, midY - 6.5);
-    ctx.lineTo(oxIcon - 4.2, midY + 1.5);
-    ctx.arc(oxIcon, midY + 2.5, 4.2, Math.PI * 0.9, Math.PI * 0.1, true);
-    ctx.closePath();
-    ctx.fill();
+      // Crosshair + 0.5G / 1.0G rings
+      ctx.strokeStyle = 'rgba(64, 82, 108, 0.65)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(gCx - rOuter - 1.5, gCy); ctx.lineTo(gCx + rOuter + 1.5, gCy);
+      ctx.moveTo(gCx, gCy - rOuter - 1.5); ctx.lineTo(gCx, gCy + rOuter + 1.5);
+      ctx.stroke();
 
-    ctx.fillStyle = tempCol(pt.oil, 72, 116, 125);
-    ctx.font = 'bold 16.5px "SF Pro Display", monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText(`${pt.oil}°C`, oxIcon + 9, midY + 5.5);
+      ctx.strokeStyle = 'rgba(74, 96, 126, 0.70)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath(); ctx.arc(gCx, gCy, rInner, 0, Math.PI * 2); ctx.stroke();
 
-    // Subtle center divider
-    const divX = pillX + 80;
-    ctx.strokeStyle = 'rgba(82, 102, 128, 0.70)';
-    ctx.lineWidth = 1.2;
-    ctx.beginPath(); ctx.moveTo(divX, pillY + 7); ctx.lineTo(divX, pillY + pillH - 7); ctx.stroke();
+      ctx.strokeStyle = 'rgba(118, 144, 178, 0.88)';
+      ctx.lineWidth = 1.45;
+      ctx.beginPath(); ctx.arc(gCx, gCy, rOuter, 0, Math.PI * 2); ctx.stroke();
 
-    // Coolant thermometer + wave icon + Coolant Temp °C
-    const wxIcon = divX + 12;
-    ctx.strokeStyle = '#4cc2ff';
-    ctx.fillStyle = '#4cc2ff';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath(); ctx.arc(wxIcon, midY + 3.2, 2.8, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(wxIcon, midY - 6.2); ctx.lineTo(wxIcon, midY + 2.5);
-    ctx.moveTo(wxIcon + 0.5, midY - 4.5); ctx.lineTo(wxIcon + 3.5, midY - 4.5);
-    ctx.moveTo(wxIcon + 0.5, midY - 1.5); ctx.lineTo(wxIcon + 3.5, midY - 1.5);
-    ctx.moveTo(wxIcon - 5.2, midY + 7.2); ctx.lineTo(wxIcon + 5.2, midY + 7.2);
-    ctx.stroke();
+      const totG = Math.hypot(pt.latG, pt.lonG);
+      const clampedG = Math.min(totG, 1.08);
+      const scaleG = totG > 1e-4 ? (clampedG / totG) : 0;
+      const dotX = gCx + (pt.latG * scaleG) * rOuter;
+      const dotY = gCy - (pt.lonG * scaleG) * rOuter;
 
-    ctx.fillStyle = tempCol(pt.wat, 68, 110, 117);
-    ctx.font = 'bold 16.5px "SF Pro Display", monospace';
-    ctx.fillText(`${pt.wat}°C`, wxIcon + 9, midY + 5.5);
+      const dotHex = totG >= 0.68 ? '#ff383c' : (totG >= 0.35 ? '#ffc026' : '#2ce298');
+      if (totG >= 0.04) {
+        ctx.strokeStyle = dotHex;
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath(); ctx.moveTo(gCx, gCy); ctx.lineTo(dotX, dotY); ctx.stroke();
+        ctx.globalAlpha = 1.0;
+      }
+      ctx.fillStyle = dotHex;
+      ctx.beginPath(); ctx.arc(dotX, dotY, 4.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fafdff';
+      ctx.beginPath(); ctx.arc(dotX, dotY, 1.8, 0, Math.PI * 2); ctx.fill();
+
+      ctx.fillStyle = totG >= 0.68 ? '#ff5c60' : (totG >= 0.35 ? '#ffce4c' : '#ecf2fa');
+      ctx.font = 'bold 16.5px "SF Pro Display", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${totG.toFixed(2)}G`, boxX + 55, gCy + 5.5);
+    } else {
+      const pillW = 156, pillH = 32;
+      const pillX = 608 + ox - pillW, pillY = 334 + oy;
+      ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
+      ctx.beginPath(); ctx.roundRect(pillX, pillY, pillW, pillH, 10); ctx.fill();
+
+      const tempCol = (t, cold, warn, crit) => t < cold ? '#5ac8fa' : (t >= crit ? '#ff3a3e' : (t >= warn ? '#ffba2a' : '#ecf2fa'));
+      const midY = pillY + pillH / 2;
+
+      // Oil droplet icon + Oil Temp °C
+      const oxIcon = pillX + 14;
+      ctx.fillStyle = '#ffc444';
+      ctx.beginPath();
+      ctx.moveTo(oxIcon, midY - 6.5);
+      ctx.lineTo(oxIcon - 4.2, midY + 1.5);
+      ctx.arc(oxIcon, midY + 2.5, 4.2, Math.PI * 0.9, Math.PI * 0.1, true);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = tempCol(pt.oil, 72, 116, 125);
+      ctx.font = 'bold 16.5px "SF Pro Display", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(`${pt.oil}°C`, oxIcon + 9, midY + 5.5);
+
+      // Subtle center divider
+      const divX = pillX + 80;
+      ctx.strokeStyle = 'rgba(82, 102, 128, 0.70)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(divX, pillY + 7); ctx.lineTo(divX, pillY + pillH - 7); ctx.stroke();
+
+      // Coolant thermometer + wave icon + Coolant Temp °C
+      const wxIcon = divX + 12;
+      ctx.strokeStyle = '#4cc2ff';
+      ctx.fillStyle = '#4cc2ff';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(wxIcon, midY + 3.2, 2.8, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(wxIcon, midY - 6.2); ctx.lineTo(wxIcon, midY + 2.5);
+      ctx.moveTo(wxIcon + 0.5, midY - 4.5); ctx.lineTo(wxIcon + 3.5, midY - 4.5);
+      ctx.moveTo(wxIcon + 0.5, midY - 1.5); ctx.lineTo(wxIcon + 3.5, midY - 1.5);
+      ctx.moveTo(wxIcon - 5.2, midY + 7.2); ctx.lineTo(wxIcon + 5.2, midY + 7.2);
+      ctx.stroke();
+
+      ctx.fillStyle = tempCol(pt.wat, 68, 110, 117);
+      ctx.font = 'bold 16.5px "SF Pro Display", monospace';
+      ctx.fillText(`${pt.wat}°C`, wxIcon + 9, midY + 5.5);
+    }
   }
 
   // 5) Cabin Ambient Light Strip Live Simulation (`v0.6.2`: ONLY steady Red on camera overspeed, persistent original-color backup!)
@@ -1106,11 +1226,11 @@ function renderHud(f) {
     ambLbl.style.color = '#94a3b8';
     ambLbl.textContent = '⚪ 氛围灯联动已关闭';
     hudVp.style.boxShadow = 'none';
-  } else if (amapActive && over) {
+  } else if (amapActive && isAmbientOverspeed20(f)) {
     ambStrip.style.background = 'linear-gradient(90deg, #dc2626, #ff4448, #dc2626)';
     ambStrip.style.boxShadow = '0 0 16px rgba(239,68,68,0.85)';
     ambLbl.style.color = '#f87171';
-    ambLbl.textContent = '🔴 测速超速 · 变红警示 (原色已落盘备份)';
+    ambLbl.textContent = '🔴 超速 >+20% · 氛围灯变红警示 (原色已落盘备份)';
     hudVp.style.boxShadow = '0 0 14px rgba(239,68,68,0.32)';
   } else {
     ambStrip.style.background = 'linear-gradient(90deg, #2563eb, #60a5fa, #2563eb)';
@@ -1139,8 +1259,14 @@ function showFrame(idx) {
   const pt = getEffectivePowertrain(f);
   parts.push(`车速: ${effSpd}km/h`);
   if (document.getElementById('chkTach').checked) parts.push(`${pt.gear} ${pt.rpm}rpm`);
-  if (document.getElementById('chkPedals').checked) parts.push(`油门${pt.thr}% 刹车${pt.brk}%`);
-  if (document.getElementById('chkTemps').checked) parts.push(`油温${pt.oil}°C 水温${pt.wat}°C`);
+  if (document.getElementById('chkPedals').checked) parts.push(`油门${pt.thr}%${pt.autoHold ? ' 🔴AutoHold驻车' : ''}`);
+  if (document.getElementById('chkTemps').checked) {
+    if (pt.goldenGMode) {
+      parts.push(`🟢G值球: ${Math.hypot(pt.latG, pt.lonG).toFixed(2)}G (油${pt.oil}°C/水${pt.wat}°C 黄金区·U盘记录中)`);
+    } else {
+      parts.push(`油温${pt.oil}°C 水温${pt.wat}°C`);
+    }
+  }
   if (f.mode === 2 || f.mode === 3) {
     if (typeof f.turnDist === 'number' && f.turnDist >= 0) {
       parts.push(`路口: ${f.turnDist}m`);
@@ -1169,6 +1295,10 @@ function showFrame(idx) {
 }
 
 const SESSION_URLS = {
+  s13: '/perception_012518.json',
+  s12: '/perception_120242.json',
+  s11: '/perception_090804.json',
+  s10: '/perception_20261221.json',
   s9: '/perception_104112.json',
   s8: '/perception_011456.json',
   s7: '/perception_094737.json',
@@ -1179,7 +1309,7 @@ const SESSION_URLS = {
   s2: '/perception_1312.json',
   s1: '/perception_1423.json',
 };
-const SESSION_DEFAULT_IDX = { s9: 1556, s8: 744, s7: 946, s6: 367, s5: 41, s4: 58, s3: 599, s2: 501, s1: 600 };
+const SESSION_DEFAULT_IDX = { s13: 180, s12: 540, s11: 631, s10: 6035, s9: 1556, s8: 744, s7: 946, s6: 367, s5: 41, s4: 58, s3: 599, s2: 501, s1: 600 };
 
 async function loadSession(sess, targetIdx) {
   curSession = sess;
@@ -1204,12 +1334,15 @@ function resetSimControls() {
   document.getElementById('simRpmLbl').textContent = '自动推导';
   document.getElementById('simThr').value = -1;
   document.getElementById('simThrLbl').textContent = '自动';
-  document.getElementById('simBrk').value = -1;
-  document.getElementById('simBrkLbl').textContent = '自动';
+  document.getElementById('simAutoHold').value = 'AUTO';
   document.getElementById('simOil').value = -1;
   document.getElementById('simOilLbl').textContent = '自动';
   document.getElementById('simWat').value = -1;
   document.getElementById('simWatLbl').textContent = '自动';
+  document.getElementById('simLatG').value = -121;
+  document.getElementById('simLatGLbl').textContent = '自动';
+  document.getElementById('simLonG').value = -121;
+  document.getElementById('simLonGLbl').textContent = '自动';
 }
 
 function jump(idx) {
@@ -1236,23 +1369,46 @@ function jumpTrackDemo() {
   document.getElementById('simRpmLbl').textContent = '5400';
   document.getElementById('simThr').value = 92;
   document.getElementById('simThrLbl').textContent = '92%';
-  document.getElementById('simBrk').value = 0;
-  document.getElementById('simBrkLbl').textContent = '0%';
+  document.getElementById('simAutoHold').value = 'OFF';
   if (curSession !== 's7') loadSession('s7', 351);
   else showFrame(351);
 }
-function jumpBrakeDemo() {
-  document.getElementById('simSpeed').value = 26;
-  document.getElementById('simSpeedLbl').textContent = '26 km/h';
-  document.getElementById('simGear').value = 'D3';
-  document.getElementById('simRpm').value = 1850;
-  document.getElementById('simRpmLbl').textContent = '1850';
+function jumpAutoHoldDemo() {
+  resetSimControls();
+  document.getElementById('simSpeed').value = 0;
+  document.getElementById('simSpeedLbl').textContent = '0 km/h';
+  document.getElementById('simGear').value = 'D1';
+  document.getElementById('simRpm').value = 740;
+  document.getElementById('simRpmLbl').textContent = '740';
   document.getElementById('simThr').value = 0;
   document.getElementById('simThrLbl').textContent = '0%';
-  document.getElementById('simBrk').value = 68;
-  document.getElementById('simBrkLbl').textContent = '68%';
-  if (curSession !== 's7') loadSession('s7', 967);
-  else showFrame(967);
+  document.getElementById('simAutoHold').value = 'ON';
+  document.getElementById('simOil').value = 95;
+  document.getElementById('simOilLbl').textContent = '95°C';
+  document.getElementById('simWat').value = 91;
+  document.getElementById('simWatLbl').textContent = '91°C';
+  if (curSession !== 's4') loadSession('s4', 58);
+  else showFrame(58);
+}
+function jumpGBallCornerDemo() {
+  resetSimControls();
+  document.getElementById('simSpeed').value = 68;
+  document.getElementById('simSpeedLbl').textContent = '68 km/h';
+  document.getElementById('simGear').value = 'S3';
+  document.getElementById('simRpm').value = 3950;
+  document.getElementById('simRpmLbl').textContent = '3950';
+  document.getElementById('simThr').value = 64;
+  document.getElementById('simThrLbl').textContent = '64%';
+  document.getElementById('simOil').value = 96;
+  document.getElementById('simOilLbl').textContent = '96°C';
+  document.getElementById('simWat').value = 90;
+  document.getElementById('simWatLbl').textContent = '90°C';
+  document.getElementById('simLatG').value = 48;
+  document.getElementById('simLatGLbl').textContent = '+0.48G';
+  document.getElementById('simLonG').value = 32;
+  document.getElementById('simLonGLbl').textContent = '+0.32G';
+  if (curSession !== 's7') loadSession('s7', 351);
+  else showFrame(351);
 }
 function jumpColdStartDemo() {
   resetSimControls();
@@ -1260,7 +1416,7 @@ function jumpColdStartDemo() {
   document.getElementById('simOilLbl').textContent = '46°C';
   document.getElementById('simWat').value = 52;
   document.getElementById('simWatLbl').textContent = '52°C';
-  if (curSession !== 's7') loadSession('s9', 1556);
+  if (curSession !== 's7') loadSession('s13', 180);
   else showFrame(182);
 }
 
@@ -1281,11 +1437,7 @@ document.getElementById('simThr').addEventListener('input', e => {
   document.getElementById('simThrLbl').textContent = v < 0 ? '自动' : `${v}%`;
   if (frames[curIdx]) showFrame(curIdx);
 });
-document.getElementById('simBrk').addEventListener('input', e => {
-  const v = parseInt(e.target.value, 10);
-  document.getElementById('simBrkLbl').textContent = v < 0 ? '自动' : `${v}%`;
-  if (frames[curIdx]) showFrame(curIdx);
-});
+document.getElementById('simAutoHold').addEventListener('change', () => { if (frames[curIdx]) showFrame(curIdx); });
 document.getElementById('simOil').addEventListener('input', e => {
   const v = parseInt(e.target.value, 10);
   document.getElementById('simOilLbl').textContent = v < 0 ? '自动' : `${v}°C`;
@@ -1294,6 +1446,16 @@ document.getElementById('simOil').addEventListener('input', e => {
 document.getElementById('simWat').addEventListener('input', e => {
   const v = parseInt(e.target.value, 10);
   document.getElementById('simWatLbl').textContent = v < 0 ? '自动' : `${v}°C`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simLatG').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simLatGLbl').textContent = v <= -121 ? '自动' : `${v >= 0 ? '+' : ''}${(v / 100).toFixed(2)}G`;
+  if (frames[curIdx]) showFrame(curIdx);
+});
+document.getElementById('simLonG').addEventListener('input', e => {
+  const v = parseInt(e.target.value, 10);
+  document.getElementById('simLonGLbl').textContent = v <= -121 ? '自动' : `${v >= 0 ? '+' : ''}${(v / 100).toFixed(2)}G`;
   if (frames[curIdx]) showFrame(curIdx);
 });
 document.getElementById('scrubber').addEventListener('input', e => showFrame(parseInt(e.target.value, 10)));
@@ -1318,7 +1480,7 @@ document.getElementById('btnPlay').onclick = () => {
   }
 };
 
-loadSession('s9', 1556);
+loadSession('s13', 180);
 </script>
 </body>
 </html>

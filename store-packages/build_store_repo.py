@@ -25,7 +25,7 @@ CAPTURE_VERSION = "0.1.4"
 CAPTURE_TOOL_ID = "xu-screen-capture"
 CAPTURE_APP_ID  = "xu_screen_capture"
 
-HUD_VERSION = "0.6.8"
+HUD_VERSION = "0.8.0"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 
@@ -184,7 +184,6 @@ def make_common_manifest_and_permissions() -> tuple[dict, dict]:
             "de.bmw.powertrain.AcceleratorPedal": "*",
             "de.bmw.chassis.VehicleStabilizationManagement": "*",
             "de.bmw.chassis.AccelerationLongitudinalLateralProvision": "*",
-            "de.bmw.chassis.SpeedAcceleration": "*",
             "de.bmw.body.Light": "*",
             "de.bmw.infrastructure.VehicleInformation": "*",
             "de.bmw.infotainment.misc.MDrive": "*",
@@ -623,8 +622,8 @@ def main() -> None:
         sid_key="SID_XAH_TITLE",
         zh_title="高德抬头显示增强",
         en_title="Amap HUD Enhancer",
-        zh_desc="在宝马原厂前挡 HUD 上实时投射高德红绿灯读秒、限速拍照预警、测速超速(+5%)红光呼吸闪烁与转向多车道引导卡片（原生车速联动，纯内存零延迟）。",
-        en_desc="Real-time CarPlay Amap traffic light countdowns, speed-limit camera alerts with +5% overspeed red flash, and multi-lane turn card on BMW HUD.",
+        zh_desc="在宝马原厂前挡 HUD 上实时投射高德红绿灯读秒、限速拍照预警、测速超速(>+10%)红光呼吸闪烁、超速(>+20%)车内氛围灯变红与转向多车道引导卡片（原生车速联动，纯内存零延迟）。",
+        en_desc="Real-time CarPlay Amap traffic light countdowns, speed-limit camera alerts (>+10% HUD flash, >+20% red ambient strip), and multi-lane turn card on BMW HUD.",
         app_dir=ROOT / "xu_amap_hud",
         icon_png=hud_icon,
         extra_requires={"cluster-render": "0.9.0"},

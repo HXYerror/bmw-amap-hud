@@ -20,10 +20,12 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
@@ -108,6 +110,8 @@ std::string getJsonStr(const std::string& s, const char* key) {
     return e == std::string::npos ? std::string{} : s.substr(p, e - p);
 }
 
+void saveConfig(const std::string& path, const DaemonConfig& cfg);
+
 void loadConfig(const std::string& path, DaemonConfig& cfg) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return;
@@ -115,6 +119,7 @@ void loadConfig(const std::string& path, DaemonConfig& cfg) {
     size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
     std::fclose(f);
     std::string s(buf, n);
+    int schemaVer          = getJsonInt(s, "schema_ver", 0);
     cfg.enabled            = getJsonBool(s, "enabled", cfg.enabled);
     cfg.showTurnAndLanes   = getJsonBool(s, "show_turn", cfg.showTurnAndLanes);
     cfg.showTrafficLight   = getJsonBool(s, "show_light", cfg.showTrafficLight);
@@ -122,12 +127,15 @@ void loadConfig(const std::string& path, DaemonConfig& cfg) {
     cfg.showOverspeedFlash = getJsonBool(s, "show_overspeed", cfg.showOverspeedFlash);
     cfg.showTachAndGear    = getJsonBool(s, "show_tach", cfg.showTachAndGear);
     cfg.showPedals         = getJsonBool(s, "show_pedals", cfg.showPedals);
-    cfg.showTemps          = getJsonBool(s, "show_temps", cfg.showTemps);
+    cfg.showTemps          = (schemaVer >= 2) ? getJsonBool(s, "show_temps", cfg.showTemps) : true;
     cfg.ambientSync        = getJsonBool(s, "ambient_sync", cfg.ambientSync);
     cfg.debugLog           = getJsonBool(s, "debug_log", cfg.debugLog);
     cfg.offsetX            = std::clamp(getJsonInt(s, "offset_x", cfg.offsetX), -180, 180);
     cfg.offsetY            = std::clamp(getJsonInt(s, "offset_y", cfg.offsetY), -120, 120);
     cfg.captureFps         = std::clamp(getJsonInt(s, "fps", cfg.captureFps), 2, 8);
+    if (schemaVer < 2) {
+        saveConfig(path, cfg);
+    }
 }
 
 void saveConfig(const std::string& path, const DaemonConfig& cfg) {
@@ -136,7 +144,7 @@ void saveConfig(const std::string& path, const DaemonConfig& cfg) {
     if (!f) return;
     std::fprintf(
         f,
-        "{\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
+        "{\n  \"schema_ver\": 2,\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
         "  \"show_overspeed\": %s,\n  \"show_tach\": %s,\n  \"show_pedals\": %s,\n  \"show_temps\": %s,\n  \"ambient_sync\": %s,\n  \"debug_log\": %s,\n  \"offset_x\": %d,\n  \"offset_y\": %d,\n  \"fps\": %d\n}\n",
         cfg.enabled ? "true" : "false",
         cfg.showTurnAndLanes ? "true" : "false",
@@ -645,10 +653,25 @@ int main(int argc, char** argv) {
     int64_t liveSomeipThrottleMs = 0;
     int liveSomeipBrakePct = -1;
     int64_t liveSomeipBrakeMs = 0;
+    bool liveSomeipAutoHold = false;
+    int64_t liveSomeipAutoHoldMs = 0;
     int liveSomeipOilTempC = -999;
     int64_t liveSomeipOilTempMs = 0;
     int liveSomeipCoolantTempC = -999;
     int64_t liveSomeipCoolantTempMs = 0;
+    int liveSomeipLatMg = -9999;
+    int64_t liveSomeipLatMgMs = 0;
+    int liveSomeipLonMg = -9999;
+    int64_t liveSomeipLonMgMs = 0;
+
+    // Buffered USB G-Force Telemetry Logger (`/media/<USB>/bmw_captures/gforce/gforce_YYYYMMDD_HHMMSS.csv`)
+    //   - Zero eMMC flash writes (only flushes when `/media/<USB>` is mounted!)
+    //   - Batches 5Hz driving samples in RAM (`gforceCsvBuf`, flushed every 3s) so USB I/O is negligible.
+    std::string gforceSessionFile;
+    std::string gforceCsvBuf;
+    gforceCsvBuf.reserve(8192);
+    int64_t lastGforceSampleMs = 0;
+    int64_t lastGforceFlushMs = 0;
     std::string savedAmbientJson; // Persisted in `/var/opt/xu-amap-hud/state/ambient_backup.json` across power-off/reboots!
     const std::string ambientBackupPath = "/var/opt/xu-amap-hud/state/ambient_backup.json";
     if (FILE* af = std::fopen(ambientBackupPath.c_str(), "rb")) {
@@ -667,20 +690,29 @@ int main(int argc, char** argv) {
         DIR* md = ::opendir("/media");
         if (!md) return {};
         std::string usbDir;
+        std::string fallbackDir;
         while (struct dirent* de = ::readdir(md)) {
             if (de->d_name[0] == '.') continue;
             std::string root = std::string("/media/") + de->d_name;
             struct stat rsb{};
             if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
+            if (::access(root.c_str(), W_OK) != 0) continue;
             std::string cand = root + "/bmw_captures";
-            ::mkdir(cand.c_str(), 0755);
             struct stat sb{};
             if (::stat(cand.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-                usbDir = cand;
+                usbDir = cand; // Prefer an already-active `bmw_captures` USB volume!
                 break;
             }
+            if (fallbackDir.empty()) fallbackDir = cand;
         }
         ::closedir(md);
+        if (usbDir.empty() && !fallbackDir.empty()) {
+            ::mkdir(fallbackDir.c_str(), 0755);
+            struct stat sb{};
+            if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+                usbDir = fallbackDir;
+            }
+        }
         return usbDir;
     };
 
@@ -770,28 +802,117 @@ int main(int argc, char** argv) {
     auto getFreshSomeipBrake = [&](int64_t nowMs) -> int {
         return (liveSomeipBrakePct >= 0 && (nowMs - liveSomeipBrakeMs) <= 6000) ? liveSomeipBrakePct : -1;
     };
+    auto getFreshSomeipAutoHold = [&](int64_t nowMs) -> bool {
+        return liveSomeipAutoHold && (nowMs - liveSomeipAutoHoldMs) <= 6000;
+    };
     auto getFreshSomeipOilTemp = [&](int64_t nowMs) -> int {
         return (liveSomeipOilTempC > -100 && (nowMs - liveSomeipOilTempMs) <= 15000) ? liveSomeipOilTempC : -999;
     };
     auto getFreshSomeipCoolantTemp = [&](int64_t nowMs) -> int {
         return (liveSomeipCoolantTempC > -100 && (nowMs - liveSomeipCoolantTempMs) <= 15000) ? liveSomeipCoolantTempC : -999;
     };
+    auto getFreshSomeipLatMg = [&](int64_t nowMs) -> int {
+        return (liveSomeipLatMg > -9000 && (nowMs - liveSomeipLatMgMs) <= 6000) ? liveSomeipLatMg : -9999;
+    };
+    auto getFreshSomeipLonMg = [&](int64_t nowMs) -> int {
+        return (liveSomeipLonMg > -9000 && (nowMs - liveSomeipLonMgMs) <= 6000) ? liveSomeipLonMg : -9999;
+    };
     auto fillFreshPowertrain = [&](HudDisplayState& st, int64_t nowMs) {
         st.engineRpm = getFreshSomeipRpm(nowMs);
         st.throttlePct = getFreshSomeipThrottle(nowMs);
         st.brakePct = getFreshSomeipBrake(nowMs);
+        st.autoHoldActive = getFreshSomeipAutoHold(nowMs);
         st.oilTempC = getFreshSomeipOilTemp(nowMs);
         st.coolantTempC = getFreshSomeipCoolantTemp(nowMs);
+        st.latAccelMg = getFreshSomeipLatMg(nowMs);
+        st.lonAccelMg = getFreshSomeipLonMg(nowMs);
         std::memset(st.gearText, 0, sizeof(st.gearText));
         if (liveSomeipGear[0] != '\0' && (nowMs - liveSomeipGearMs) <= 60000) {
             std::snprintf(st.gearText, sizeof(st.gearText), "%s", liveSomeipGear);
         }
     };
 
-    // Ambient Light Target: ONLY turn steady RED on camera overspeed (`overspeed_red`), NEVER touch traffic lights!
+    auto maybeSampleAndFlushGforceUsb = [&](int64_t nowMs, bool forceFlush) {
+        int latMg = getFreshSomeipLatMg(nowMs);
+        int lonMg = getFreshSomeipLonMg(nowMs);
+        int spd = getFreshSomeipSpeed(nowMs);
+        int totMg = (latMg > -9000 || lonMg > -9000)
+                    ? (int)std::round(std::hypot(latMg > -9000 ? latMg : 0, lonMg > -9000 ? lonMg : 0))
+                    : -1;
+        // Sample at ~5Hz (every 200ms) when moving (`spd > 0`) or experiencing acceleration (`totMg >= 25`),
+        // or 0.5Hz (every 2000ms) when stationary so long red-light stops don't bloat CSV files!
+        int64_t samplePeriodMs = (spd > 0 || totMg >= 25) ? 200 : 2000;
+        if (totMg >= 0 && (nowMs - lastGforceSampleMs) >= samplePeriodMs) {
+            lastGforceSampleMs = nowMs;
+            auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            int effLat = (latMg > -9000) ? latMg : 0;
+            int effLon = (lonMg > -9000) ? lonMg : 0;
+            char row[192];
+            int n = std::snprintf(
+                row, sizeof(row),
+                "%lld,%lld,%.3f,%.3f,%.3f,%d,%d,%s,%d,%d,%d,%d\n",
+                (long long)wallMs, (long long)nowMs,
+                effLat * 0.001, effLon * 0.001, totMg * 0.001,
+                spd, getFreshSomeipRpm(nowMs),
+                (liveSomeipGear[0] != '\0' && (nowMs - liveSomeipGearMs) <= 60000) ? liveSomeipGear : "",
+                getFreshSomeipThrottle(nowMs), getFreshSomeipAutoHold(nowMs) ? 1 : 0,
+                getFreshSomeipOilTemp(nowMs), getFreshSomeipCoolantTemp(nowMs)
+            );
+            if (n > 0 && gforceCsvBuf.size() < 65536) {
+                gforceCsvBuf.append(row, (size_t)n);
+            }
+        }
+
+        if (!gforceCsvBuf.empty() && (forceFlush || (nowMs - lastGforceFlushMs) >= 3000 || gforceCsvBuf.size() >= 4096)) {
+            lastGforceFlushMs = nowMs;
+            std::string usbDir = findUsbCapturesDir();
+            if (usbDir.empty()) {
+                // No USB stick inserted: cap ring buffer so RAM never grows, never touch eMMC!
+                if (gforceCsvBuf.size() > 16384) gforceCsvBuf.erase(0, gforceCsvBuf.size() - 8192);
+                return;
+            }
+            std::string gDir = usbDir + "/gforce";
+            ::mkdir(gDir.c_str(), 0755);
+            if (gforceSessionFile.empty() || gforceSessionFile.find(gDir) != 0) {
+                std::time_t tt = std::time(nullptr);
+                struct tm tmv{};
+                ::localtime_r(&tt, &tmv);
+                char fname[96];
+                if (tmv.tm_year + 1900 >= 2024) {
+                    std::snprintf(fname, sizeof(fname), "/gforce_%04d%02d%02d_%02d%02d%02d.csv",
+                                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                } else {
+                    std::snprintf(fname, sizeof(fname), "/gforce_boot_%lld.csv", (long long)(nowMs / 1000));
+                }
+                gforceSessionFile = gDir + fname;
+            }
+            struct stat gsb{};
+            bool writeHdr = (::stat(gforceSessionFile.c_str(), &gsb) != 0 || gsb.st_size == 0);
+            if (!writeHdr && gsb.st_size > 32 * 1024 * 1024) {
+                gforceSessionFile.clear(); // Rotate cleanly if single session exceeds 32 MB
+                return;
+            }
+            if (FILE* gf = std::fopen(gforceSessionFile.c_str(), "ab")) {
+                if (writeHdr) {
+                    static constexpr const char* kCsvHdr =
+                        "epoch_ms,mono_ms,lat_g,lon_g,total_g,speed_kmh,rpm,gear,throttle_pct,autohold,oil_c,coolant_c\n";
+                    std::fwrite(kCsvHdr, 1, std::strlen(kCsvHdr), gf);
+                }
+                std::fwrite(gforceCsvBuf.data(), 1, gforceCsvBuf.size(), gf);
+                std::fflush(gf);
+                ::fsync(::fileno(gf));
+                std::fclose(gf);
+                gforceCsvBuf.clear();
+            }
+        }
+    };
+
+    // Ambient Light Target: ONLY turn steady RED when overspeeding by > +20% (`hudState.overspeedAmbient`), NEVER touch traffic lights!
     auto computeAmbientTarget = [&]() -> const char* {
         if (!cfg.enabled || !cfg.ambientSync || !hudState.visible) return "restore";
-        if (hudState.overspeedCamera && cfg.showOverspeedFlash) return "overspeed_red";
+        if (hudState.overspeedAmbient) return "overspeed_red";
         return "restore";
     };
 
@@ -825,13 +946,13 @@ int main(int argc, char** argv) {
         char buf[2400];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.6.8\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.0\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
             "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
             "\"capture_mode\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\","
             "\"scene\":\"%s\",\"turn_dist\":%d,\"lights\":\"%s\",\"cam_limit\":%d,\"cam_dist\":%d,"
             "\"int_active\":%s,\"int_avg\":%d,\"int_rem\":%d,\"ball_over\":%s,"
-            "\"car_speed\":%d,\"speed_src\":\"%s\",\"rpm\":%d,\"gear\":\"%s\",\"throttle\":%d,\"brake\":%d,\"oil_c\":%d,\"coolant_c\":%d,\"overspeed\":%s,"
+            "\"car_speed\":%d,\"speed_src\":\"%s\",\"rpm\":%d,\"gear\":\"%s\",\"throttle\":%d,\"brake\":%d,\"autohold\":%s,\"oil_c\":%d,\"coolant_c\":%d,\"lat_mg\":%d,\"lon_mg\":%d,\"overspeed\":%s,"
             "\"lanes\":%zu,\"frames\":%llu,\"vision_ms\":%.2f,"
             "\"anon_mb\":%.1f,\"cpu_pct\":%.1f,\"sys_avail_mb\":%.0f,\"paused\":%s}",
             cfg.enabled ? "true" : "false",
@@ -865,8 +986,11 @@ int main(int argc, char** argv) {
             (liveSomeipGear[0] != '\0' && (monoMs() - liveSomeipGearMs) <= 60000) ? liveSomeipGear : "",
             getFreshSomeipThrottle(monoMs()),
             getFreshSomeipBrake(monoMs()),
+            getFreshSomeipAutoHold(monoMs()) ? "true" : "false",
             getFreshSomeipOilTemp(monoMs()),
             getFreshSomeipCoolantTemp(monoMs()),
+            getFreshSomeipLatMg(monoMs()),
+            getFreshSomeipLonMg(monoMs()),
             (hudState.overspeedCamera && cfg.showOverspeedFlash) ? "true" : "false",
             hudState.laneBar.lanes.size(),
             (unsigned long long)framesProcessed,
@@ -891,7 +1015,8 @@ int main(int argc, char** argv) {
             if (health.selfAnonMb > 160.0) {
                 if (++anonBreachStreak >= 3) {
                     std::fprintf(stderr, "Resource guard stop: RssAnon %.1f MB > 160 MB\n", health.selfAnonMb);
-                    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                    maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
                     grabber.stop();
                     return 99;
                 }
@@ -902,7 +1027,8 @@ int main(int argc, char** argv) {
             if (health.cpuPct1Core > 65.0) {
                 if (++cpuBreachStreak >= 10) {
                     std::fprintf(stderr, "Resource guard stop: CPU %.1f%% > 65%% for 10s\n", health.cpuPct1Core);
-                    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                    maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
                     grabber.stop();
                     return 99;
                 }
@@ -911,7 +1037,8 @@ int main(int argc, char** argv) {
             }
 
             if (health.sysAvailMb < 100.0) {
-                hudClient.updateHudLayer(false, nullptr, 800, 480);
+                maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
                 grabber.stop();
                 return 99;
             } else if (health.sysAvailMb < 200.0) {
@@ -986,6 +1113,13 @@ int main(int argc, char** argv) {
                     liveSomeipBrakePct = br;
                     liveSomeipBrakeMs = now;
                 }
+                int ah = getJsonInt(line, "autohold", -1);
+                if (ah == 0 || ah == 1) {
+                    bool ahBool = (ah == 1);
+                    if (ahBool != liveSomeipAutoHold || liveSomeipAutoHoldMs == 0) powertrainChanged = true;
+                    liveSomeipAutoHold = ahBool;
+                    liveSomeipAutoHoldMs = now;
+                }
                 int oil = getJsonInt(line, "oil_c", -999);
                 if (oil >= -48 && oil <= 195) {
                     if (oil != liveSomeipOilTempC) powertrainChanged = true;
@@ -997,6 +1131,18 @@ int main(int argc, char** argv) {
                     if (wat != liveSomeipCoolantTempC) powertrainChanged = true;
                     liveSomeipCoolantTempC = wat;
                     liveSomeipCoolantTempMs = now;
+                }
+                int latMg = getJsonInt(line, "lat_mg", -9999);
+                if (latMg >= -3000 && latMg <= 3000) {
+                    if (std::abs(latMg - liveSomeipLatMg) >= 15 || liveSomeipLatMg <= -9000) powertrainChanged = true;
+                    liveSomeipLatMg = latMg;
+                    liveSomeipLatMgMs = now;
+                }
+                int lonMg = getJsonInt(line, "lon_mg", -9999);
+                if (lonMg >= -3000 && lonMg <= 3000) {
+                    if (std::abs(lonMg - liveSomeipLonMg) >= 15 || liveSomeipLonMg <= -9000) powertrainChanged = true;
+                    liveSomeipLonMg = lonMg;
+                    liveSomeipLonMgMs = now;
                 }
             }
             else if (cmd == "someip_probe") {
@@ -1020,14 +1166,16 @@ int main(int argc, char** argv) {
                 grabber.stop();
                 tracker.reset();
                 hudState = {};
-                hudClient.updateHudLayer(false, nullptr, 800, 480);
+                maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
             }
             ctl.broadcast(buildStatusJson());
         }
 
         if (!cfg.enabled || lowMemPaused) {
             grabber.stop();
-            hudClient.updateHudLayer(false, nullptr, 800, 480);
+            maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
             ::usleep(100000);
             continue;
         }
@@ -1150,15 +1298,18 @@ int main(int argc, char** argv) {
                 if (renderState.gearText[0] == '\0') std::snprintf(renderState.gearText, sizeof(renderState.gearText), "D4");
                 if (renderState.throttlePct < 0) renderState.throttlePct = 42;
                 if (renderState.brakePct < 0) renderState.brakePct = 0;
-                if (renderState.oilTempC <= -100) renderState.oilTempC = 98;
+                if (renderState.oilTempC <= -100) renderState.oilTempC = 96;
                 if (renderState.coolantTempC <= -100) renderState.coolantTempC = 90;
+                if (renderState.latAccelMg <= -9000) renderState.latAccelMg = 240;
+                if (renderState.lonAccelMg <= -9000) renderState.lonAccelMg = 180;
             }
 
             bool hasActiveTelemetry = (lcfg.showTachAndGear && (renderState.gearText[0] != '\0' || renderState.engineRpm >= 0)) ||
-                                      (lcfg.showPedals && (renderState.throttlePct >= 0 || renderState.brakePct >= 0)) ||
+                                      (lcfg.showPedals && (renderState.throttlePct >= 0 || renderState.autoHoldActive)) ||
                                       (lcfg.showTemps && (renderState.oilTempC > -100 || renderState.coolantTempC > -100));
             if (!renderState.visible && !hasActiveTelemetry) {
-                hudClient.updateHudLayer(false, nullptr, 800, 480);
+                maybeSampleAndFlushGforceUsb(monoMs(), true);
+    hudClient.updateHudLayer(false, nullptr, 800, 480);
             } else {
                 HudCanvasRenderer::renderHud800x480(renderState, lastTurn, lcfg, hud800);
                 // Check if any pixel in `hud800` is non-transparent (`alpha > 0`) via 32-bit word scan:
@@ -1177,6 +1328,8 @@ int main(int argc, char** argv) {
             }
         }
 
+        maybeSampleAndFlushGforceUsb(now, false);
+
         if (now - lastUsbLogMs >= 2000) {
             lastUsbLogMs = now;
             maybeDumpSomeipInterfacesToUsb();
@@ -1188,6 +1341,7 @@ int main(int argc, char** argv) {
         ::usleep(15000); // 15ms idle sleep (< 0.5% CPU when waiting for next FIFO frame)
     }
 
+    maybeSampleAndFlushGforceUsb(monoMs(), true);
     hudClient.updateHudLayer(false, nullptr, 800, 480);
     grabber.stop();
     return 0;

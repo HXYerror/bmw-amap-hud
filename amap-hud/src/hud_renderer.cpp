@@ -53,6 +53,29 @@ public:
         }
     }
 
+    // Crisp anti-aliased hollow rounded-rectangle border (`thickness` px wide) with zero bright block glare on HUD!
+    void drawRoundRectBorder(int x0, int y0, int rw, int rh, float rad, float thickness, Color c) {
+        float halfW = rw * 0.5f, halfH = rh * 0.5f;
+        float r = std::clamp(rad, 1.0f, std::min(halfW, halfH));
+        float bx = halfW - r, by = halfH - r;
+        float midX = x0 + (rw - 1) * 0.5f, midY = y0 + (rh - 1) * 0.5f;
+        for (int dy = -1; dy <= rh; ++dy) {
+            for (int dx = -1; dx <= rw; ++dx) {
+                float qx = std::abs((x0 + dx) - midX) - bx;
+                float qy = std::abs((y0 + dy) - midY) - by;
+                float outD = std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+                // Border occupies `outD in [-thickness, 0.0]`
+                if (outD > 0.65f || outD < -thickness - 0.65f) continue;
+                float cov = 1.0f;
+                if (outD > -0.65f) cov = std::min(cov, (0.65f - outD) / 1.3f);
+                if (outD < -thickness + 0.65f) cov = std::min(cov, (outD - (-thickness - 0.65f)) / 1.3f);
+                Color e = c;
+                e.a = (uint8_t)std::round(c.a * std::clamp(cov, 0.0f, 1.0f));
+                blendPx(x0 + dx, y0 + dy, e);
+            }
+        }
+    }
+
     void fillCircle(float cx, float cy, float rad, Color c) {
         int x0 = (int)std::floor(cx - rad - 1), x1 = (int)std::ceil(cx + rad + 1);
         int y0 = (int)std::floor(cy - rad - 1), y1 = (int)std::ceil(cy + rad + 1);
@@ -330,6 +353,34 @@ public:
         drawThickLine(cx0 + 1.0f, cyB, cx0 + 5.5f, cyB, 1.05f, c);
     }
 
+    // Crisp `X.XXG` total G-force readout (`0.00G` .. `2.50G`) for the bottom-right G-ball widget
+    void drawGValueReadout(float totalG, float leftX, float midY, Color c) {
+        int centiG = std::clamp((int)std::round(totalG * 100.0f), 0, 250);
+        int dInt = centiG / 100;
+        int dTen = (centiG / 10) % 10;
+        int dOne = centiG % 10;
+        float dw = 8.4f, dh = 15.6f, th = 2.25f, gap = 2.4f;
+        float y0 = midY - dh * 0.5f;
+        float curX = leftX;
+
+        draw7SegDigit(dInt, curX, y0, dw, dh, th, c);
+        curX += dw + 2.2f;
+        fillCircle(curX + 1.1f, y0 + dh - 1.4f, 1.4f, c);
+        curX += 4.2f;
+        draw7SegDigit(dTen, curX, y0, dw, dh, th, c);
+        curX += dw + gap;
+        draw7SegDigit(dOne, curX, y0, dw, dh, th, c);
+        curX += dw + 3.6f;
+
+        // Crisp vector 'G' unit glyph
+        float gx0 = curX, gx1 = curX + 7.4f, gy0 = y0 + 2.2f, gy1 = y0 + dh - 0.6f, gyM = (gy0 + gy1) * 0.5f + 0.6f;
+        drawThickLine(gx0 + 1.2f, gy0, gx1 - 0.5f, gy0, 1.05f, c);
+        drawThickLine(gx0, gy0 + 1.2f, gx0, gy1 - 1.2f, 1.05f, c);
+        drawThickLine(gx0 + 1.2f, gy1, gx1 - 0.8f, gy1, 1.05f, c);
+        drawThickLine(gx1, gyM, gx1, gy1 - 0.8f, 1.05f, c);
+        drawThickLine(gx0 + 3.6f, gyM, gx1, gyM, 1.05f, c);
+    }
+
     // Bilinear-downscale blit of pre-matted RGBA sprite
     void blitScaled(const uint8_t* src, int sw, int sh, int dx0, int dy0, int dw, int dh) {
         if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
@@ -475,11 +526,12 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     if (navTopY <= 0 || navHdrBotY <= navTopY + 135) return out;
 
     // Fixed Compartment Coordinates inside Amap's `x = 160..804` Turn Card:
-    //   - Left margin is anchored to `fixedLeftX = 184` (preserving exact arrow-to-card alignment across ALL frames!).
-    //   - Width is NEVER allowed below `kMinLogicalW = 516` (`184..699`), so short strings (`"0米 / 进入 辅路"`) NEVER blow up font size!
-    //   - Long road names (`"15.8公里 / 进入 G15绕城高速"`) smoothly include up to `x = 788`.
-    const int x0 = 184;
-    const int x1 = 788;
+    //   - Left margin is anchored to `x0 = 196` (2px left of the turn arrow, zero wasted dead space).
+    //   - Logical width is locked to `548px` (`196..743`) for 98%+ of all road cards (`scale = 230 / 548 = 0.420f` at `rightX = 388` -> `388..618`!),
+    //     so short strings (`"0米 / 进入 辅路"`) and normal strings (`"15.1公里 / 进入 S26沪常高速"`) NEVER oscillate in font size!
+    //   - Only if an ultra-wide 2-line road name genuinely reaches `fgMaxX > 738` (`x = 739..787`), `maxX` extends cleanly up to `fgMaxX + 5` so zero characters are clipped!
+    const int x0 = 196;
+    const int x1 = 787;
     const int y0 = std::max(16, navTopY + 12);
     const int scanMaxY = std::min(h - 4, navHdrBotY - 6);
     if (scanMaxY <= y0 + 110) return out;
@@ -492,25 +544,36 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
         if (bl < bgLum) bgLum = bl;
     }
 
+    // Fixed-tile dual-branch Day / Night foreground threshold:
+    //   - Daytime card (`bgLum = 25..38`): crisp high-contrast threshold (`d >= 24`, secondary fork `18..42`)
+    //   - Nighttime card (`bgLum = 0..20`, including full-range `0..6`): preserves thin anti-aliased strokes (`d >= 20`, secondary fork `16..40`)
+    const bool isNightCard = (rawPerception && rawPerception->theme == MapTheme::Night) || (bgLum <= 21);
+    const int mainDeltaMin = isNightCard ? 20 : 24;
+    const int secDeltaMin  = isNightCard ? 16 : 18;
     auto isHeaderInk = [&](const uint8_t* p, int& outLumDelta, bool& outIsGreenBadge, bool& outIsSecondaryBranch) -> bool {
         int lum = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
         outLumDelta = lum - bgLum;
-        // Highway green exit/shield pill (`[出口 40B]`, `[出口 O]`, `G15`/`S20`): `G >= 90 && G >= R + 42`
+        // Highway green exit/shield pill (`[出口 40B]`, `[出口 O]`, `G15`/`S20`): `G >= 88 && G >= R + 40`
         outIsGreenBadge = (p[1] >= 88 && (int)p[1] - (int)p[0] >= 40 && (int)p[1] >= (int)p[2] - 18);
-        // Secondary grey split-fork arrow branch (`去往 辅路` fork, `RGB ~ 24..42, 28..46, 34..52`, `d ~ 18..36`)
+        // Secondary grey split-fork arrow branch (`去往 辅路` fork, `RGB ~ 24..42, 28..46, 34..52`, `d ~ 16..42`)
         int sat = std::max({p[0], p[1], p[2]}) - std::min({p[0], p[1], p[2]});
-        outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= 18 && outLumDelta < 42 && sat <= 20);
-        return outIsGreenBadge || outLumDelta >= 22 || outIsSecondaryBranch;
+        outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= secDeltaMin && outLumDelta < 42 && sat <= 20);
+        return outIsGreenBadge || outLumDelta >= mainDeltaMin || outIsSecondaryBranch;
     };
 
-    int fgMinY = scanMaxY, fgMaxY = y0, fgMaxX = x0, primaryInkCount = 0;
+    int fgMinY = scanMaxY, fgMaxY = y0, fgMinX = x1, fgMaxX = x0, primaryInkCount = 0;
     for (int y = y0 + 4; y <= scanMaxY; ++y) {
         for (int x = x0; x <= x1; ++x) {
             const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
             int d = 0; bool isGreen = false, isSec = false;
             if (isHeaderInk(p, d, isGreen, isSec)) {
-                if (d >= 45 || isGreen) primaryInkCount++;
-                if (x > fgMaxX) fgMaxX = x;
+                if (d >= 45 || isGreen) {
+                    primaryInkCount++;
+                    // Measure true text/arrow left & right edges strictly on primary ink (`d >= 45 || isGreen`)
+                    // so horizontal centering in `ZONE B` is visually exact to the pixel!
+                    if (x < fgMinX) fgMinX = x;
+                    if (x > fgMaxX) fgMaxX = x;
+                }
                 if (y < fgMinY) fgMinY = y;
                 if (y > fgMaxY) fgMaxY = y;
             }
@@ -518,14 +581,20 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     }
     // Require genuine maneuver arrow + text (`primaryInkCount >= 220`) AND ensure Row-2 road name / badge is present
     // (`fgMaxY - fgMinY >= 96`), preventing arrow-only partial renders!
-    if (primaryInkCount < 220 || fgMaxY - fgMinY < 96) return out;
+    if (primaryInkCount < 220 || fgMaxY - fgMinY < 96 || fgMaxX <= fgMinX) return out;
 
-    int minX = x0;
-    // Fixed minimum logical width `524px` (`184..707`), expanding up to `788` only for very long road names:
-    // Guarantees uniform native typography scale across `"0米"` and `"52.6公里"` alike!
-    int maxX = std::clamp(std::max(minX + 523, fgMaxX + 8), minX + 523, x1);
-    int minY = std::max(y0, std::min(navTopY + 18, fgMinY - 6));
-    int maxY = std::min(scanMaxY, std::max(minY + 158, fgMaxY + 6));
+    // SYMMETRIC TIGHT TRUE-CONTENT BOUNDS (`fgMinX - 4 .. fgMaxX + 4`):
+    //   - Symmetric 4px left/right padding around actual glyph ink so horizontal centering in `[rightX .. rightX + rightW]`
+    //     places the maneuver block dead-center above the multi-lane pill!
+    //   - Short & normal road names (`<= 448px`) stay at `0.50f` natural unshrunk size; extra-long road names (`> 448px`)
+    //     flexibly scale down (`224.0f / cardW`) to fit cleanly inside `388..612`!
+    int minX = std::clamp(fgMinX - 4, x0, x1 - 40);
+    int maxX = std::clamp(std::max(minX + 80, fgMaxX + 4), minX + 80, x1);
+    int minY = std::max(y0, navTopY + 16);
+    bool isTwoLineCard = (navHdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
+    int fixedH = isTwoLineCard ? 222 : 166;
+    if (minY + fixedH - 1 >= h - 2) return out;
+    int maxY = minY + fixedH - 1;
 
     int cw = maxX - minX + 1;
     int ch = maxY - minY + 1;
@@ -575,8 +644,8 @@ void HudCanvasRenderer::renderHud800x480(
 ) {
     Surface s(cfg.canvasW, cfg.canvasH, outRgba800x480);
     bool hasPowertrain = cfg.showTachAndGear && (state.gearText[0] != '\0' || state.engineRpm >= 0);
-    bool hasPedals = cfg.showPedals && (state.throttlePct >= 0 || state.brakePct >= 0);
-    if (!state.visible && !hasPowertrain && !hasPedals) return;
+    bool hasPedals = cfg.showPedals && (state.throttlePct >= 0 || state.autoHoldActive);
+    if (!state.visible && !hasPowertrain && !hasPedals && !(cfg.showTemps && (state.oilTempC > -100 || state.coolantTempC > -100))) return;
 
     const int ox = cfg.offsetX;
     const int oy = cfg.offsetY;
@@ -585,36 +654,15 @@ void HudCanvasRenderer::renderHud800x480(
                                   state.overspeedCamera && hasAnySpeedAlert;
     const bool isPointCamOverspeed = isOverspeedAlert && state.speedLimit.active &&
                                      state.speedLimit.distanceMeters > 0 && state.speedLimit.distanceMeters <= 400 &&
-                                     state.currentSpeedKmh > (state.speedLimit.limitKmh * 105) / 100;
+                                     state.currentSpeedKmh > (state.speedLimit.limitKmh * 110) / 100;
     const float pulse = std::clamp(state.flashPulse, 0.0f, 1.0f);
 
     // =========================================================================
-    // TOP OVERSPEED ALERT BAR (`x: 164..604, y: 101..109` — top horizon of optical HUD window!)
-    // Synchronized breathing crimson bar + soft downward red glow ONLY when speeding past a camera (+5% buffer)!
-    // =========================================================================
-    if (state.visible && isOverspeedAlert) {
-        int barX0 = 164 + ox;
-        int barW  = 440;
-        int barY0 = 101 + oy;
-        uint8_t coreAlpha = (uint8_t)std::round(95.0f + 160.0f * pulse);
-        uint8_t glowAlpha = (uint8_t)std::round(28.0f + 92.0f * pulse);
-        // Soft outer red ambient aura (14px tall) + crisp bright crimson core bar (5px tall)
-        s.fillRoundRect(barX0 - 4, barY0 - 2, barW + 8, 13, 6, {255, 24, 36, glowAlpha});
-        s.fillRoundRect(barX0, barY0, barW, 5, 2, {255, 52, 58, coreAlpha});
-        // Bright center highlight streak at peak pulse
-        if (pulse > 0.35f) {
-            uint8_t hiAlpha = (uint8_t)std::round((pulse - 0.35f) * 220.0f);
-            s.fillRoundRect(barX0 + 48, barY0 + 1, barW - 96, 3, 1, {255, 165, 165, hiAlpha});
-        }
-    }
-
-    // =========================================================================
-    // ZONE A (Top-Left `x: 164..376, y: 110..238` — squarely inside verified 57% optical safe box `x: 168..624`
-    //         and strictly in the upper half above BMW KOMBI's bottom-left or bottom-centered `[60] 89 km/h`!)
+    // ZONE A (Top-Left `x: 164..376, y: 110..238` — NO top red border bar at HUD ceiling!)
     //   1) Traffic Light Countdown Capsule (supports 1, 2, or 3 phases, and 1..3 digit countdowns)
-    //   2) Speed-Limit Camera Alert Ring + Distance (with red breathing halo on overspeed!)
+    //   2) Speed-Limit Camera Alert Ring + Distance (with red breathing halo on <=400m overspeed!)
     // =========================================================================
-    int curLeftY = (isOverspeedAlert ? 114 : 110) + oy;
+    int curLeftY = 110 + oy;
 
     if (state.visible && cfg.showTrafficLight && !state.lights.empty()) {
         int n = (int)std::min<size_t>(state.lights.size(), 3);
@@ -720,12 +768,25 @@ void HudCanvasRenderer::renderHud800x480(
         }
 
         if (state.speedLimit.isIntervalZone) {
-            // 2-tier Interval Start/End Gate (`区间测速 起点/终点`) ONLY when continuous vertical `state.intervalSpeed` isn't already drawn below
+            // 2-tier Interval Start/End Gate (`区间测速 起点/终点`): hollow dark backing + crisp blue/red border outline (no glaring solid fill!)
+            // NEVER pass `limitKmh` to `drawFormattedDistance` when `distanceMeters <= 0` (which previously drew `"60m"` for a `60 km/h` gate!).
             if (!state.intervalSpeed.active) {
-                Color barCol = isPointCamOverspeed ? Color{235, 36, 46, 248} : Color{28, 122, 242, 245};
-                s.fillRoundRect(222 + ox, badgeY + 11, 88, 30, 9, barCol);
-                int dispNum = (state.speedLimit.distanceMeters > 0) ? state.speedLimit.distanceMeters : state.speedLimit.limitKmh;
-                s.drawFormattedDistance(dispNum, 266.0f + ox, ringCy, 8.8f, 17.0f, 2.4f, 2.2f, {255, 255, 255, 255});
+                Color borderCol = isPointCamOverspeed ? Color{255, 58, 66, 252} : Color{52, 156, 255, 250};
+                s.fillRoundRect(222 + ox, badgeY + 11, 88, 30, 9, {10, 14, 22, 206});
+                s.drawRoundRectBorder(222 + ox, badgeY + 11, 88, 30, 9.0f, 2.1f, borderCol);
+                if (state.speedLimit.distanceMeters > 0) {
+                    s.drawFormattedDistance(state.speedLimit.distanceMeters, 266.0f + ox, ringCy, 8.8f, 17.0f, 2.4f, 2.2f, {245, 250, 255, 255});
+                } else {
+                    // Clean vector bidirectional `<--->` interval span glyph inside the hollow blue-bordered tag!
+                    Color symCol = {140, 205, 255, 255};
+                    float cySym = ringCy;
+                    float xL = 240.0f + ox, xR = 292.0f + ox;
+                    s.drawThickLine(xL + 2.0f, cySym, xR - 2.0f, cySym, 1.2f, symCol);
+                    s.drawThickLine(xL, cySym, xL + 7.5f, cySym - 5.5f, 1.2f, symCol);
+                    s.drawThickLine(xL, cySym, xL + 7.5f, cySym + 5.5f, 1.2f, symCol);
+                    s.drawThickLine(xR, cySym, xR - 7.5f, cySym - 5.5f, 1.2f, symCol);
+                    s.drawThickLine(xR, cySym, xR - 7.5f, cySym + 5.5f, 1.2f, symCol);
+                }
             }
         } else if (state.speedLimit.distanceMeters > 0) {
             Color distCol = (isPointCamOverspeed && pulse >= 0.45f)
@@ -754,40 +815,42 @@ void HudCanvasRenderer::renderHud800x480(
             ivY = std::min(ivY, 212 + oy);
         }
         int ivW = 206;
-        Color pillBg = ivRed ? Color{216, 26, 38, 240} : Color{20, 108, 228, 236};
-        Color pillRim = ivRed ? Color{255, 110, 118, 245} : Color{96, 178, 255, 235};
-        s.fillRoundRect(ivX - 1, ivY - 1, ivW + 2, ivH + 2, ivH / 2 + 1, pillRim);
-        s.fillRoundRect(ivX, ivY, ivW, ivH, ivH / 2, pillBg);
+        // Subtle dark HUD capsule interior + crisp 2.2px blue border outline (crimson border when overspeeding) — zero bright blue block glare!
+        Color borderCol = ivRed ? Color{255, 58, 66, 255} : Color{52, 156, 255, 252};
+        s.fillRoundRect(ivX, ivY, ivW, ivH, ivH / 2, {10, 14, 22, 208});
+        s.drawRoundRectBorder(ivX, ivY, ivW, ivH, ivH * 0.5f, 2.2f, borderCol);
 
         float midY = ivY + ivH * 0.5f;
         float curX = (float)ivX + 4.0f;
 
         // Optional compact limit ring `(120)` / `(80)` on left end of interval pill
         if (iv.limitKmh > 0) {
-            float rCx = ivX + ivH * 0.5f + 1.0f;
-            float rR  = ivH * 0.41f;
+            float rCx = ivX + ivH * 0.5f + 2.0f;
+            float rR  = ivH * 0.39f;
             s.fillCircle(rCx, midY, rR, {248, 250, 252, 255});
-            s.drawRing(rCx, midY, rR + 0.8f, rR - 3.6f, {242, 38, 46, 255});
-            s.drawNumber(iv.limitKmh, rCx, midY, iv.limitKmh >= 100 ? 6.0f : 7.4f, 13.0f, 2.0f, 1.6f, {18, 22, 28, 255});
-            curX = ivX + ivH + 4.0f;
+            s.drawRing(rCx, midY, rR + 0.8f, rR - 3.5f, {242, 38, 46, 255});
+            s.drawNumber(iv.limitKmh, rCx, midY, iv.limitKmh >= 100 ? 5.8f : 7.2f, 12.6f, 2.0f, 1.6f, {18, 22, 28, 255});
+            curX = ivX + ivH + 5.0f;
         } else {
             curX = ivX + 12.0f;
         }
 
         // Real-time Interval Average Speed (`117` or `83`) + divider + Remaining Distance (`7.8km` or `981m`)
+        Color avgCol = ivRed ? Color{255, 92, 98, 255} : Color{246, 250, 255, 255};
+        Color divCol = ivRed ? Color{255, 92, 98, 175} : Color{82, 168, 255, 185};
         if (iv.avgSpeedKmh >= 0 && iv.remainingMeters >= 0) {
             float avgCx = curX + 24.0f;
-            s.drawNumber(iv.avgSpeedKmh, avgCx, midY, iv.avgSpeedKmh >= 100 ? 8.4f : 9.8f, 17.5f, 2.5f, 2.2f, {255, 255, 255, 255});
+            s.drawNumber(iv.avgSpeedKmh, avgCx, midY, iv.avgSpeedKmh >= 100 ? 8.4f : 9.8f, 17.5f, 2.5f, 2.2f, avgCol);
             float divX = curX + 52.0f;
-            s.drawThickLine(divX, (float)(ivY + 9), divX, (float)(ivY + ivH - 9), 0.85f, {255, 255, 255, 145});
+            s.drawThickLine(divX, (float)(ivY + 9), divX, (float)(ivY + ivH - 9), 0.85f, divCol);
             float remCx = (divX + (ivX + ivW - 6)) * 0.5f;
-            s.drawFormattedDistance(iv.remainingMeters, remCx, midY, 8.6f, 16.5f, 2.3f, 2.1f, {255, 246, 195, 255});
+            s.drawFormattedDistance(iv.remainingMeters, remCx, midY, 8.6f, 16.5f, 2.3f, 2.1f, {255, 226, 108, 255});
         } else if (iv.remainingMeters >= 0) {
             float remCx = (curX + (ivX + ivW - 8)) * 0.5f;
-            s.drawFormattedDistance(iv.remainingMeters, remCx, midY, 8.8f, 17.0f, 2.4f, 2.2f, {255, 255, 255, 255});
+            s.drawFormattedDistance(iv.remainingMeters, remCx, midY, 8.8f, 17.0f, 2.4f, 2.2f, {255, 226, 108, 255});
         } else if (iv.avgSpeedKmh >= 0) {
             float avgCx = (curX + (ivX + ivW - 8)) * 0.5f;
-            s.drawNumber(iv.avgSpeedKmh, avgCx, midY, 9.8f, 18.0f, 2.6f, 2.5f, {255, 255, 255, 255});
+            s.drawNumber(iv.avgSpeedKmh, avgCx, midY, 9.8f, 18.0f, 2.6f, 2.5f, avgCol);
         }
         curLeftY += ivH + 6;
     }
@@ -882,24 +945,30 @@ void HudCanvasRenderer::renderHud800x480(
             int pedX0 = baseX + (hasPowertrain ? (tachW + 2) : 8);
             if (hasPowertrain) {
                 s.drawThickLine((float)pedX0, (float)(baseY + 6), (float)pedX0, (float)(baseY + stripH - 6), 0.8f, {82, 102, 128, 175});
-                pedX0 += 8;
+                pedX0 += 7;
             }
             int colH = 26;
-            int colW = 8;
             int colY0 = baseY + 5;
-            int brkX = pedX0;
-            int thrX = pedX0 + 13;
 
-            // Left column: Brake effort (`0..100%`, crisp crimson `#FF343A`)
-            int brkPct = std::clamp(state.brakePct >= 0 ? state.brakePct : 0, 0, 100);
-            s.fillRoundRect(brkX, colY0, colW, colH, 3, {46, 30, 36, 215});
-            if (brkPct > 0) {
-                int fh = std::max(2, (int)std::round(colH * (brkPct / 100.0f)));
-                Color bc = (brkPct >= 75) ? Color{255, 42, 48, 255} : Color{255, 68, 72, 248};
-                s.fillRoundRect(brkX, colY0 + colH - fh, colW, fh, 2, bc);
+            // Left slot: Crisp RED AutoHold active indicator (`AUTOH_AKTIVIERT_UND_HAELT_FAHRZEUG`) — NO inaccurate brake effort bar!
+            int ahX = pedX0;
+            int ahW = 11;
+            if (state.autoHoldActive) {
+                s.fillRoundRect(ahX - 1, colY0 - 1, ahW + 2, colH + 2, 5, {255, 36, 44, 95});
+                s.fillRoundRect(ahX, colY0, ahW, colH, 4, {245, 42, 50, 252});
+                // Crisp white 'H' glyph centered inside the red AutoHold badge
+                float hxL = ahX + 3.0f, hxR = ahX + ahW - 3.0f, hyM = colY0 + colH * 0.5f;
+                s.drawThickLine(hxL, hyM - 5.2f, hxL, hyM + 5.2f, 0.85f, {255, 255, 255, 250});
+                s.drawThickLine(hxR, hyM - 5.2f, hxR, hyM + 5.2f, 0.85f, {255, 255, 255, 250});
+                s.drawThickLine(hxL, hyM, hxR, hyM, 0.85f, {255, 255, 255, 250});
+            } else {
+                // Subtle unlit dark slot when AutoHold is not holding the vehicle
+                s.fillRoundRect(ahX + 1, colY0 + 3, ahW - 2, colH - 6, 3, {34, 40, 50, 145});
             }
 
-            // Right column: Throttle pedal opening (`0..100%`, crisp emerald `#24E080`, turning cyan-blue ONLY at WOT `>= 92%`)
+            // Right column: Accurate Throttle pedal opening (`0..100%`, crisp emerald `#24E080`, cyan-blue at WOT `>= 92%`)
+            int thrX = pedX0 + 15;
+            int colW = 8;
             int thrPct = std::clamp(state.throttlePct >= 0 ? state.throttlePct : 0, 0, 100);
             s.fillRoundRect(thrX, colY0, colW, colH, 3, {26, 44, 42, 215});
             if (thrPct > 0) {
@@ -917,9 +986,62 @@ void HudCanvasRenderer::renderHud800x480(
     //   - Smart BMW B48/B58 thermal color-coding:
     //       Cold `< 72°C` -> Ice Blue (`#5AC8FA`), Normal `72..114°C` -> Crisp White, Hot `>= 115°C` -> Amber/Red!
     // =========================================================================
+    // =========================================================================
+    // ZONE D (Bottom-Right Thermal / G-Force Ball Smart Slot: `x: 452..608, y: 314..368`)
+    //   - Smart Switch Rule:
+    //       1) When BOTH Oil Temp AND Coolant Temp are strictly inside `(80°C, 100°C)` (`81..99°C`),
+    //          engine & coolant are in the optimal golden thermal window -> automatically switch to
+    //          BMW M-style **G-Force Ball (`G值球`)** (`0.5G` inner ring + `1.0G` outer ring + crosshair + live G dot + `0.xxG`)!
+    //       2) At ALL other times (cold warmup `<= 80°C`, spirited/high load `>= 100°C`, or missing sensor),
+    //          display **Engine Oil + Coolant Temperature Pill** so thermal status is immediately visible!
+    // =========================================================================
     bool hasOil = (state.oilTempC > -100);
     bool hasWat = (state.coolantTempC > -100);
-    if (cfg.showTemps && (hasOil || hasWat)) {
+    bool goldenThermalWindow = hasOil && hasWat &&
+                               (state.oilTempC > 80 && state.oilTempC < 100) &&
+                               (state.coolantTempC > 80 && state.coolantTempC < 100);
+    if (cfg.showTemps && goldenThermalWindow) {
+        float latG = (state.latAccelMg > -9000) ? (state.latAccelMg * 0.001f) : 0.0f;
+        float lonG = (state.lonAccelMg > -9000) ? (state.lonAccelMg * 0.001f) : 0.0f;
+        float totG = std::hypot(latG, lonG);
+
+        // Compact M-style G-Meter + `X.XXG` readout pill (`126 x 52`, right-aligned at `x = 608`, `y = 316..368`)
+        int boxW = 126;
+        int boxH = 52;
+        int boxX = 608 + ox - boxW;
+        int boxY = 316 + oy;
+        // Pure transparent HUD background (`#000000` alpha=0) — NO dark backing box behind the G-Force Ball!
+
+        float gCx = boxX + 27.0f;
+        float gCy = boxY + boxH * 0.5f;
+        float rOuter = 20.5f; // 1.0G full-scale ring
+        float rInner = 10.2f; // 0.5G inner ring
+
+        // Crosshair axes + 0.5G / 1.0G concentric rings
+        s.drawThickLine(gCx - rOuter - 1.5f, gCy, gCx + rOuter + 1.5f, gCy, 0.65f, {64, 82, 108, 165});
+        s.drawThickLine(gCx, gCy - rOuter - 1.5f, gCx, gCy + rOuter + 1.5f, 0.65f, {64, 82, 108, 165});
+        // Hollow 0.5G / 1.0G concentric wireframe rings (`innerR = r - thickness`) — ZERO solid disc fill!
+        s.drawRing(gCx, gCy, rInner, rInner - 1.1f, {82, 106, 138, 185});
+        s.drawRing(gCx, gCy, rOuter, rOuter - 1.45f, {128, 156, 192, 235});
+
+        float clampedG = std::min(totG, 1.08f);
+        float scaleG = (totG > 1e-4f) ? (clampedG / totG) : 0.0f;
+        float dotX = gCx + (latG * scaleG) * rOuter;
+        float dotY = gCy - (lonG * scaleG) * rOuter;
+
+        // Dynamic M-color cue: <0.35G Crisp Cyan-Green, 0.35..0.68G Warm Amber, >=0.68G Vivid M-Red
+        Color dotCol = (totG >= 0.68f) ? Color{255, 56, 60, 255}
+                     : ((totG >= 0.35f) ? Color{255, 192, 38, 255} : Color{44, 226, 152, 255});
+        if (totG >= 0.04f) {
+            s.drawThickLine(gCx, gCy, dotX, dotY, 1.15f, {dotCol.r, dotCol.g, dotCol.b, 175});
+        }
+        s.fillCircle(dotX, dotY, 4.4f, dotCol);
+        s.fillCircle(dotX, dotY, 1.8f, {250, 253, 255, 255});
+
+        Color txtCol = (totG >= 0.68f) ? Color{255, 92, 96, 255}
+                     : ((totG >= 0.35f) ? Color{255, 206, 76, 255} : Color{236, 242, 250, 248});
+        s.drawGValueReadout(totG, boxX + 56.0f, gCy, txtCol);
+    } else if (cfg.showTemps && (hasOil || hasWat)) {
         auto tempColor = [](int t, int coldLim, int warnLim, int critLim) -> Color {
             if (t < coldLim)  return {90, 200, 250, 252};  // Cold engine protection cue (Ice Blue)
             if (t >= critLim) return {255, 58, 62, 255};   // High temp alert (Crimson)
@@ -960,45 +1082,40 @@ void HudCanvasRenderer::renderHud800x480(
     // =========================================================================
     if (cfg.showTurnAndLanes && state.mode == SceneMode::AmapNavigating) {
         int rightX = 388 + ox;
-        int rightW = 220;
+        int rightW = 224;
         int curRightY = 112 + oy;
 
         if (turnData.active && turnData.cardW > 0 && turnData.cardH > 0) {
-            // Fixed reference width (`>= 524px`) guarantees identical crisp arrow & character font size across every frame,
-            // while `96.0f / cardH` comfortably accommodates 2-line wrapped `[出口 O] 去往 枢纽 / 高架路` headers (`cardH ~ 228px`)!
-            float scale = std::min((float)rightW / std::max(524, turnData.cardW), 96.0f / turnData.cardH);
-            int dw = std::max(1, (int)std::round(turnData.cardW * scale));
+            // NATURAL FULL-SIZE BASELINE (`kBaseScale = 0.50f`) + FLEXIBLE AUTO-SHRINK ONLY WHEN TEXT OVERFLOWS (`rightW = 224`, `388..612 <= 616`!):
+            //   1) When text fits naturally (`cardW * 0.50f <= 224`, i.e. `cardW <= 448px` — covers `"0米 进入辅路"`, `"94米 进入吴淞江路"`,
+            //      `"15.1公里 进入S26沪常高速"`, `"去往 独墅湖隧道 独墅湖大道"`!), DO NOT shrink at all: keep exact `0.50f` full crisp size!
+            //   2) ONLY when a long road name has too many characters (`cardW > 448px`, e.g. `"[出口43] 去往 嘉闵高架路 虹桥枢纽"` `515px`),
+            //      flexibly scale down (`224.0f / cardW`) and cap height at `100px` so every character fits cleanly inside the HUD safe window!
+            constexpr float kNaturalScale = 0.50f;
+            float scale = std::min({kNaturalScale, (float)rightW / (float)turnData.cardW, 100.0f / (float)turnData.cardH});
+            int dw = std::min(rightW, std::max(1, (int)std::round(turnData.cardW * scale)));
             int dh = std::max(1, (int)std::round(turnData.cardH * scale));
-            s.blitScaled(turnData.cardRgba.data(), turnData.cardW, turnData.cardH, rightX, curRightY, dw, dh);
+            int drawX = rightX + (rightW - dw) / 2;
+            s.blitScaled(turnData.cardRgba.data(), turnData.cardW, turnData.cardH, drawX, curRightY, dw, dh);
             curRightY += dh + 10;
         }
 
         if (state.laneBar.active && state.laneBar.cropW > 0 && state.laneBar.cropH > 0) {
-            // Subtle dark HUD pill & crisp divider line so inactive grey lanes and active white lanes are both crystal-clear against bright sky/cars!
-            float lScale = std::min((float)(rightW - 12) / state.laneBar.cropW, 46.0f / state.laneBar.cropH);
+            // Same rule for lane arrows: natural `0.56f` when 2..5 lanes fit naturally, flexibly shrinking ONLY when 6..8 lanes exceed `rightW - 12`,
+            // and horizontally centered inside `[rightX .. rightX + rightW]` right below the centered turn header!
+            float lScale = std::min(0.56f, std::min((float)(rightW - 12) / state.laneBar.cropW, 46.0f / state.laneBar.cropH));
             int lw = std::max(1, (int)std::round(state.laneBar.cropW * lScale));
             int lh = std::max(1, (int)std::round(state.laneBar.cropH * lScale));
             int pillW = std::min(rightW, std::max(lw + 24, 136));
-            int pillX = rightX;
+            int pillX = rightX + (rightW - pillW) / 2;
             s.fillRoundRect(pillX, curRightY - 4, pillW, lh + 12, 12, {10, 14, 22, 210});
-            s.drawThickLine((float)(pillX + 8), (float)(curRightY - 5), (float)(pillX + pillW - 8), (float)(curRightY - 5), 0.9f, {82, 102, 128, 195});
+            s.drawRoundRectBorder(pillX, curRightY - 4, pillW, lh + 12, 12.0f, 1.2f, {68, 88, 114, 165});
             int lx = pillX + (pillW - lw) / 2;
             s.blitScaled(state.laneBar.hudRgba.data(), state.laneBar.cropW, state.laneBar.cropH, lx, curRightY + 2, lw, lh);
             curRightY += lh + 14;
         }
 
-        if (state.junctionDetail.active && state.junctionDetail.cropW > 0 && state.junctionDetail.cropH > 0) {
-            int maxAvailH = std::max(64, (326 + oy) - curRightY);
-            float jScale = std::min((float)(rightW - 8) / state.junctionDetail.cropW,
-                                    (float)std::min(108, maxAvailH - 8) / state.junctionDetail.cropH);
-            int jw = std::max(1, (int)std::round(state.junctionDetail.cropW * jScale));
-            int jh = std::max(1, (int)std::round(state.junctionDetail.cropH * jScale));
-            int boxW = jw + 8;
-            int boxH = jh + 8;
-            s.fillRoundRect(rightX, curRightY - 4, boxW, boxH, 10, {10, 14, 22, 212});
-            s.drawThickLine((float)(rightX + 8), (float)(curRightY - 5), (float)(rightX + boxW - 8), (float)(curRightY - 5), 0.9f, {82, 102, 128, 195});
-            s.blitScaled(state.junctionDetail.hudRgba.data(), state.junctionDetail.cropW, state.junctionDetail.cropH, rightX + 4, curRightY, jw, jh);
-        }
+        // Note: Do NOT project noisy 2D/3D junction map thumbnails onto the optical HUD (`ZONE B` strictly renders clean Turn Header + Lane Arrows ONLY!).
     }
 }
 

@@ -15,6 +15,36 @@ enum class SceneMode : uint8_t {
     AmapNavigating,    // Amap active route guidance (dark top-left turn card)
 };
 
+enum class MapTheme : uint8_t {
+    Unknown = 0,
+    Day = 1,   // Bright CarPlay frosted dock & light map sky/buttons (`dockMed >= 120 || mapP75 >= 135`)
+    Night = 2, // Dark CarPlay frosted dock & dark navy map/capsules (`dockMed < 120 && mapP75 < 135`)
+};
+
+// Fixed physical ROI tiles on 1920x720 CarPlay Amap canvas (deterministic slot geometry):
+struct AmapFixedLayout {
+    static constexpr int kCanvasW = 1920;
+    static constexpr int kCanvasH = 720;
+    static constexpr int kLeftDockMaxX = 156;
+    static constexpr int kRightToolbarMinX = 1790;
+    static constexpr int kNavCardMinX = 160;
+    static constexpr int kNavCardMaxX = 808;
+    static constexpr int kNavCardTopNormalY = 20;
+    static constexpr int kNavCardTopShiftedY = 144;
+    static constexpr int kSpeedBallCx = 904;
+    static constexpr int kSpeedBallCy = 96;
+    static constexpr int kSpeedBallBoxX0 = 830;
+    static constexpr int kSpeedBallBoxX1 = 998;
+    static constexpr int kSpeedBallBoxY1 = 168;
+    static constexpr int kIntervalBoxX0 = 836;
+    static constexpr int kIntervalBoxX1 = 974;
+    static constexpr int kIntervalBoxY0 = 165;
+    static constexpr int kIntervalBoxY1 = 388;
+    static constexpr int kBottomLeftOverlayMaxX = 622;
+    static constexpr int kBottomLeftOverlayMinY = 458;
+    static constexpr int kBottomRoadBarMinY = 634;
+};
+
 enum class LightColor : uint8_t {
     None = 0,
     Red = 1,
@@ -94,6 +124,7 @@ struct IntersectionLightGroup {
 
 struct FramePerception {
     SceneMode mode = SceneMode::NotAmap;
+    MapTheme theme = MapTheme::Unknown;              // Deterministic Day vs Night visual theme for dual-branch segmentation!
     std::vector<TrafficLightPhase> lights;           // Primary nearest intersection lights (backward-compatible)
     std::vector<IntersectionLightGroup> lightGroups; // ALL valid candidate intersections sorted nearest-first for spatial-temporal tracking!
     SpeedLimitAlert speedLimit;

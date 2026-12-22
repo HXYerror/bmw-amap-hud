@@ -32,6 +32,10 @@ def discover_sessions(dataset_dir: Path) -> dict[str, str]:
         "s7": "094737",
         "s8": "011456",
         "s9": "104112",
+        "s10": "20261221_000500",
+        "s11": "20261221_090804",
+        "s12": "20261221_120242",
+        "s13": "20261222_012518",
     }
     all_dirs = sorted(d for d in dataset_dir.iterdir() if d.is_dir() and d.name.startswith("session_"))
     resolved: dict[str, str] = {}

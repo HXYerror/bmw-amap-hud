@@ -9,11 +9,21 @@ void HudTemporalTracker::reset() {
     primaryTrackId_ = -1;
     lastPrimaryEndAnchorY_ = -1;
     lastPrimaryEndAvgCy_ = -1;
+    lastPrimaryEndPillX_ = -1;
+    lastPrimaryEndTurnDistM_ = -1;
+    lastPrimaryEndColor_ = LightColor::None;
+    lastPrimaryEndDir_ = ArrowDir::Straight;
+    lastPrimaryEndBaseSec_ = -1;
+    lastPrimaryEndBaseMs_ = 0;
     lastPrimaryWasCapsule_ = false;
     lastPrimaryExpiredMs_ = -99999;
     lastSpeed_ = {};
     lastSpeedSeenMs_ = 0;
     speedConfirmCount_ = 0;
+    pendingSpeedLimitKmh_ = 0;
+    pendingSpeedLimitStreak_ = 0;
+    pendingSpeedDistM_ = -1;
+    pendingSpeedDistStreak_ = 0;
     lastInterval_ = {};
     lastIntervalSeenMs_ = 0;
     lastRoadLimitKmh_ = 0;
@@ -28,6 +38,7 @@ void HudTemporalTracker::reset() {
     maneuverCrossedMs_ = -99999;
     lastUpdateMs_ = 0;
     overspeedLatched_ = false;
+    ambientOverspeedLatched_ = false;
     lastLanes_ = {};
     lastLaneSeenMs_ = 0;
     laneEmptyStreak_ = 0;
@@ -158,14 +169,15 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             }
         }
 
-        // 1) Stationary / creeping at intersection (`0..3 km/h`):
-        //    - Confirmed RED light (`confirmFrames >= 3`): car CANNOT legally or physically cross the stop-line!
-        //      Hold up to `90000ms` (until `calcExpectedSec <= 0` or Amap flips the intersection to Green!).
-        //    - Confirmed GREEN light (`confirmFrames >= 3`, e.g. stopped behind queued cars that haven't moved yet):
-        //      Hold up to `8000ms` if occluded while completely stopped (`0..2 km/h`), or `3500ms` when creeping (`3..5 km/h`).
-        if (trk.confirmFrames >= 3 && resolvedSpeed >= 0 && resolvedSpeed <= 3) {
+        // 1) Stationary / creeping at intersection (`0..3 km/h`, OR `resolvedSpeed < 0` when live `turnDistanceMeters` is frozen
+        //    `|out.turnDistanceMeters - trk.lastTurnDistM| <= 2` at an intersection `<= 120m`!):
+        bool stationaryByTurnDist = (resolvedSpeed < 0 && out.mode == SceneMode::AmapNavigating &&
+                                     out.turnDistanceMeters >= 4 && out.turnDistanceMeters <= 120 &&
+                                     trk.lastTurnDistM >= 4 &&
+                                     std::abs(out.turnDistanceMeters - trk.lastTurnDistM) <= 2);
+        if (trk.confirmFrames >= 3 && ((resolvedSpeed >= 0 && resolvedSpeed <= 3) || stationaryByTurnDist)) {
             if (p0.color == LightColor::Red) return 90000;
-            if (p0.color == LightColor::Green && resolvedSpeed <= 2) return 8000;
+            if (p0.color == LightColor::Green && (resolvedSpeed <= 2 || stationaryByTurnDist)) return 8000;
         }
         if (trk.confirmFrames < 2) return 1400;
 
@@ -176,7 +188,7 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         if ((trk.avgCy >= 520 && resolvedSpeed >= 6) ||
             (trk.avgCy >= 500 && resolvedSpeed > 11) ||
             (trk.avgCy >= 420 && resolvedSpeed > 24) ||
-            (trk.avgCy >= 460 && resolvedSpeed < 0)) {
+            (trk.avgCy >= 460 && resolvedSpeed < 0 && !stationaryByTurnDist)) {
             return 900;
         }
 
@@ -185,6 +197,23 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         //     Expire after `1400ms` (1 coast frame max) instead of lingering `3250ms` onto the new road!
         if (trk.avgCy >= 280 && trk.routeDistX >= 185 && resolvedSpeed > 20) {
             return 1400;
+        }
+
+        // 2c) Top-edge / post-maneuver vanishing expiry (`S2#470..482` where a top-clipped light at `avgCy <= 28` rolled completely
+        //     off the top edge of the screen while driving at `>= 12 km/h`, OR `S8#1004..1008` where an unaligned side-road capsule
+        //     at `routeDistX >= 175` vanished while stopped/creeping):
+        //     Expire within `1400ms` instead of coasting for 15 seconds when the bulb already exited the screen!
+        //     (Note: For confirmed `isArrowCapsule` tracks at an active intersection `12 <= turnDistanceMeters <= 150`, allow 1..2s coast `2200ms`
+        //     so a 1-frame Amap zoom/occlusion like `094036#300` or `090804#618` never blinks off!)
+        if (trk.avgCy <= 28 && resolvedSpeed >= 12) {
+            return 1400;
+        }
+        if (trk.routeDistX >= 175 && !trk.matchedPole) {
+            if (trk.confirmFrames >= 3 && trk.isArrowCapsule &&
+                out.turnDistanceMeters >= 11 && out.turnDistanceMeters <= 150) {
+                return 2200;
+            }
+            return 900;
         }
 
         // 3) Distance-Integrated Long-Occlusion Survival (`<= 15000ms`):
@@ -332,6 +361,15 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
                                            (prev.confirmCount <= 1 && curIdx < 5 &&
                                             obs.dirConfidence >= 0.92f && obs.dirConfidence >= prev.dirScores[curIdx]);
                     int reqStreak = (prev.confirmCount < 4 || prev.lastCy <= 35) ? 2 : ((obs.cy >= 24 && obs.cy <= 380) ? 3 : 99);
+                    // Prevent Left <-> Right horizontal arrow flip during Amap's green pie-sweep animation (`012518#188..192` `[G-L 19..15]`):
+                    // once `Left` or `Right` is confirmed (`prev.dirScores[curIdx] >= 0.85f`), NEVER flip to the opposite horizontal
+                    // direction (`Left <-> Right`) unless `obs.dirConfidence >= 0.90f` across `>= 4` frames!
+                    bool oppositeHorizFlip = ((prev.dir == ArrowDir::Left && obs.dir == ArrowDir::Right) ||
+                                              (prev.dir == ArrowDir::Right && obs.dir == ArrowDir::Left));
+                    if (oppositeHorizFlip && curIdx < 5 && prev.dirScores[curIdx] >= 0.85f && obs.dirConfidence < 0.90f) {
+                        reqStreak = 99;
+                        earlyLowConfFix = false;
+                    }
                     if ((scoreBeats && (prev.pendingDirStreak >= reqStreak || prev.confirmCount <= 1)) || earlyLowConfFix) {
                         prev.dir = obs.dir;
                         if (newIdx < 5) prev.dirScores[newIdx] = std::max(prev.dirScores[newIdx], 1.2f);
@@ -417,15 +455,14 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
                                          obs.seconds >= 15 && prev.pendingJumpStreak >= 1 &&
                                          std::abs(obs.seconds - prev.pendingJumpSec) <= 3);
                 // Immediate 1/2-digit -> 3-digit prefix recovery (`f=1674 11 -> 113` where first frame(s) read truncated `11` or `10`
-                // and the very next frame reads full `113`/`108` at the same spot!):
-                bool threeDigitRecovery = (!bottomCrossingNoise && prev.confirmCount <= 5 &&
-                                           prev.lastDisplayedSec >= 1 && prev.lastDisplayedSec <= 38 &&
-                                           obs.seconds >= 75 && obs.seconds <= 199 &&
+                // and the very next frame reads full `113`/`108` at the same spot — NEVER trigger when `prev.confirmCount >= 3` was already
+                // smoothly counting down `21 -> 20 -> 19` like `S10#1199` where zebra stripe on right could mimic a 3rd digit!):
+                bool threeDigitRecovery = (!bottomCrossingNoise && prev.confirmCount <= 2 &&
+                                           prev.lastDisplayedSec >= 1 && prev.lastDisplayedSec <= 19 &&
+                                           obs.seconds >= 100 && obs.seconds <= 199 &&
                                            std::abs(obs.cx - prev.lastCx) <= 75 && std::abs(obs.cy - prev.lastCy) <= 85 &&
-                                           ((obs.seconds / 10 >= prev.lastDisplayedSec - 1 && obs.seconds / 10 <= prev.lastDisplayedSec + 2) ||
-                                            (std::abs((obs.seconds % 100) - expSec) <= 2) ||
-                                            (obs.seconds >= 75 && obs.seconds < 100 && std::abs((obs.seconds % 10) - (expSec % 10)) <= 1 && prev.pendingJumpStreak >= 1) ||
-                                            (obs.seconds >= 100 && prev.pendingJumpStreak >= 1)));
+                                           ((obs.seconds / 10 >= prev.lastDisplayedSec - 1 && obs.seconds / 10 <= prev.lastDisplayedSec + 1) ||
+                                            (std::abs((obs.seconds % 100) - expSec) <= 2)));
                 if (jumpConfirmed || genuineNewTrackJump || twoDigitRecovery || threeDigitRecovery || prev.confirmCount <= 1) {
                     prev.dir = obs.dir;
                     for (float& s : prev.dirScores) s = 0.0f;
@@ -458,7 +495,12 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             }
         } else {
             // Genuine phase color transition AT THE SAME INTERSECTION (e.g. Red `1` -> Green `36`, or Green `1` -> Yellow `3` -> Red `52`)!
+            ArrowDir keepDir = prev.dir;
             prev = initTrackedPhase(obs, (obs.seconds >= 10) ? 3 : 2);
+            if (prev.dir == ArrowDir::Circle && obs.hasArrowCapsule && keepDir != ArrowDir::Circle) {
+                prev.dir = keepDir;
+                if ((int)keepDir < 5) prev.dirScores[(int)keepDir] = 0.95f;
+            }
         }
     };
 
@@ -475,7 +517,6 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
 
             int dxPill = std::abs(grp.pillMidX - trk.pillMidX);
             int dyCy   = std::abs(grp.avgCy - trk.avgCy);
-            int dyAnch = std::abs(grp.anchorY - trk.anchorY);
 
             // Check 1: Exact countdown continuity (`|obs.sec - expSec| <= 2` in same color)
             // Note: When Amap zooms the 3D camera at an intersection (`s094106 f161..172`, `f423..424`, `f735..737`, `f976..977`),
@@ -506,7 +547,11 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
                 }
             }
 
-            if (countdownMatch && dxPill <= 240 && dyCy <= 165) {
+            // Allow large horizontal callout relocation (`dxPill <= 540`) during Amap's 3D intersection zoom-in (`082838#159` `1091 -> 1533`,
+            // `012053#154` `1197 -> 1672`) when the track is ALREADY confirmed (`trk.confirmFrames >= 3`), arrow capsule, AND exact `1s` countdown matches!
+            int maxCdDx = (trk.confirmFrames >= 3 && grp.isArrowCapsule && trk.isArrowCapsule) ? 540 : 240;
+            int maxCdDy = (trk.confirmFrames >= 3 && grp.isArrowCapsule && trk.isArrowCapsule) ? 210 : 165;
+            if (countdownMatch && dxPill <= maxCdDx && dyCy <= maxCdDy) {
                 int score = 2000 - dxPill - dyCy * 2;
                 if (score > bestMatchScore) {
                     bestMatchScore = score;
@@ -518,12 +563,20 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             // Check 2: Same physical intersection spatial match:
             int signedDyCy = grp.avgCy - trk.avgCy;
             bool validPerspectiveMotion = (signedDyCy >= -45 && signedDyCy <= (trk.avgCy >= 260 ? 130 : 75));
-            bool sameSpatialSpot = (dxPill <= 85 && validPerspectiveMotion && std::abs(grp.anchorY - trk.anchorY) <= (trk.avgCy >= 260 ? 130 : 75));
-            if (sameSpatialSpot) {
-                int exp0 = calcExpectedSec(trk.phases[0]);
+            bool sameSpatialSpot = (dxPill <= 125 && validPerspectiveMotion && std::abs(grp.anchorY - trk.anchorY) <= (trk.avgCy >= 260 ? 130 : 85));
+            // Also match immediate intersection phase transition (`Red 2..0s -> Green >= 12s` or `Green/Yellow 2..0s -> Red >= 15s`)
+            // when approaching the SAME intersection (`dxPill <= 220 && |signedDyCy| <= 135`)!
+            int exp0 = calcExpectedSec(trk.phases[0]);
+            bool activeIntersectionFlip = (grp.phases[0].color != trk.phases[0].color) &&
+                                          (exp0 <= 4) &&
+                                          ((timestampMs - trk.lastSeenMs) <= 4500) &&
+                                          (dxPill <= 220 && std::abs(signedDyCy) <= 135) &&
+                                          (grp.phases[0].seconds >= 10 || grp.phases[0].color == LightColor::Yellow);
+            if (sameSpatialSpot || activeIntersectionFlip) {
                 bool capTypeChanged = (grp.isArrowCapsule != trk.isArrowCapsule);
-                bool plausiblePhaseFlip = (grp.phases[0].color != trk.phases[0].color) &&
-                                          (exp0 <= 5 || (timestampMs - trk.lastSeenMs) >= 1200 || grp.phases[0].seconds >= 12);
+                bool plausiblePhaseFlip = activeIntersectionFlip ||
+                                          ((grp.phases[0].color != trk.phases[0].color) &&
+                                           (exp0 <= 5 || (timestampMs - trk.lastSeenMs) >= 1200 || grp.phases[0].seconds >= 12));
                 bool sameColorSameSpot  = (grp.phases[0].color == trk.phases[0].color) &&
                                           (!capTypeChanged || (exp0 >= 0 && grp.phases[0].seconds >= 0 && std::abs(grp.phases[0].seconds - exp0) <= 3) || dxPill <= 42) &&
                                           !(trk.confirmFrames >= 4 && exp0 >= 0 && grp.phases[0].seconds >= 0 &&
@@ -594,7 +647,6 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
                     TrackedPhase matched = initTrackedPhase(obs, (obs.seconds >= 10 || grp.phases.size() >= 2) ? 2 : 1);
                     for (const auto& prev : trk.phases) {
                         if (prev.color == obs.color && (timestampMs - prev.lastSeenMs) <= 3250) {
-                            int expPrev = calcExpectedSec(prev);
                             if (prev.dir == obs.dir ||
                                 (grp.phases.size() == trk.phases.size() && prev.confirmCount >= 2 && std::abs(obs.cx - prev.lastCx) <= 24)) {
                                 matched.dir = prev.dir;
@@ -658,9 +710,40 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             //   - Only dual/triple-phase Cruise panels (`grp.phases.size() >= 2` with matching phase countdowns) start at `2`.
             bool verifiedMultiPhase = (!coldSuspect && grp.phases.size() >= 2 &&
                                        grp.phases[0].seconds >= 0 && grp.phases[1].seconds >= 0);
-            nt.confirmFrames = verifiedMultiPhase ? 2 : 1;
+            // Instant Re-Acquisition / Phase-Flip Inheritance for Recently Occluded Same-Intersection Primary (`<= 22s`):
+            bool instantResume = false;
+            int64_t sinceExpMs = timestampMs - lastPrimaryExpiredMs_;
+            if (!coldSuspect && !maneuverJustCrossed && grp.phases.size() == 1 &&
+                lastPrimaryExpiredMs_ > 0 && sinceExpMs >= 0 && sinceExpMs <= 22000 &&
+                lastPrimaryEndBaseSec_ >= 0) {
+                int expOldSec = std::max(0, lastPrimaryEndBaseSec_ - (int)((timestampMs - lastPrimaryEndBaseMs_ + 250) / 1000));
+                bool sameManeuver = (lastPrimaryEndTurnDistM_ < 0 || out.turnDistanceMeters < 0 ||
+                                     out.turnDistanceMeters <= lastPrimaryEndTurnDistM_ + 20);
+                bool sameCountdown = (grp.phases[0].color == lastPrimaryEndColor_ &&
+                                      expOldSec >= 2 && grp.phases[0].seconds >= 2 &&
+                                      std::abs(grp.phases[0].seconds - expOldSec) <= 3 &&
+                                      sameManeuver);
+                bool immediateFlip = (grp.phases[0].color != lastPrimaryEndColor_ &&
+                                      sinceExpMs <= 6500 && expOldSec <= 3 &&
+                                      grp.phases[0].seconds >= 12 &&
+                                      sameManeuver &&
+                                      (std::abs(grp.pillMidX - lastPrimaryEndPillX_) <= 260 ||
+                                       (out.turnDistanceMeters >= 0 && out.turnDistanceMeters <= 160)));
+                if (sameCountdown || immediateFlip) {
+                    instantResume = true;
+                }
+            }
+            nt.confirmFrames = instantResume ? 3 : (verifiedMultiPhase ? 2 : 1);
+            if (instantResume) {
+                nt.firstSeenMs = timestampMs - 1000;
+            }
             for (const auto& obs : grp.phases) {
-                nt.phases.push_back(initTrackedPhase(obs, nt.confirmFrames));
+                TrackedPhase tp = initTrackedPhase(obs, nt.confirmFrames);
+                if (instantResume && tp.dir == ArrowDir::Circle && obs.hasArrowCapsule && lastPrimaryEndDir_ != ArrowDir::Circle) {
+                    tp.dir = lastPrimaryEndDir_;
+                    if ((int)tp.dir < 5) tp.dirScores[(int)tp.dir] = 0.90f;
+                }
+                nt.phases.push_back(tp);
             }
             tracks_.push_back(std::move(nt));
             trackUsed.push_back(true);
@@ -671,12 +754,26 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
     // so we NEVER fall back to a far/off-route secondary bubble right after a closer arrow-capsule only scrolled off the top edge (`avgCy < 240`)!
     int prevPrimaryEndAnchorY = -1;
     int prevPrimaryEndAvgCy = -1;
+    int prevPrimaryEndPillX = -1;
+    int prevPrimaryEndTurnDistM = -1;
+    LightColor prevPrimaryEndCol = LightColor::None;
+    ArrowDir prevPrimaryEndDir = ArrowDir::Straight;
+    int prevPrimaryEndBaseSec = -1;
+    int64_t prevPrimaryEndBaseMs = 0;
     bool prevPrimaryWasCap = false;
     for (const auto& t : tracks_) {
         if (t.id == primaryTrackId_) {
             prevPrimaryEndAnchorY = t.smoothedAnchorY;
             prevPrimaryEndAvgCy = t.avgCy;
+            prevPrimaryEndPillX = t.pillMidX;
+            prevPrimaryEndTurnDistM = t.lastTurnDistM;
             prevPrimaryWasCap = t.isArrowCapsule;
+            if (!t.phases.empty()) {
+                prevPrimaryEndCol = t.phases[0].color;
+                prevPrimaryEndDir = t.phases[0].dir;
+                prevPrimaryEndBaseSec = t.phases[0].baseSeconds;
+                prevPrimaryEndBaseMs = t.phases[0].baseTimeMs;
+            }
             break;
         }
     }
@@ -691,6 +788,12 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         if (!stillAlive && prevPrimaryEndAvgCy >= 0) {
             lastPrimaryEndAnchorY_ = prevPrimaryEndAnchorY;
             lastPrimaryEndAvgCy_ = prevPrimaryEndAvgCy;
+            lastPrimaryEndPillX_ = prevPrimaryEndPillX;
+            lastPrimaryEndTurnDistM_ = prevPrimaryEndTurnDistM;
+            lastPrimaryEndColor_ = prevPrimaryEndCol;
+            lastPrimaryEndDir_ = prevPrimaryEndDir;
+            lastPrimaryEndBaseSec_ = prevPrimaryEndBaseSec;
+            lastPrimaryEndBaseMs_ = prevPrimaryEndBaseMs;
             lastPrimaryWasCapsule_ = prevPrimaryWasCap;
             lastPrimaryExpiredMs_ = timestampMs;
         }
@@ -721,15 +824,17 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
 
     IntersectionTrack* curPrimary = findTrackById(primaryTrackId_);
 
-    // Check if `curPrimary` was just crossed at speed while a live next-intersection track (`>= 10s` or arrow capsule — NEVER a tiny
-    // single-digit distant bubble like `(4)` in `s4 f034`!) is already visible ahead (`s094106 f434->435`, `f595->596`, `s102747 f383->384`)!
+    // Check if `curPrimary` was just crossed at speed OR dropped behind the ego car (`liveObsCy >= 518` suppressed by `detectTrafficLights`)
+    // while a live next-intersection track (`>= 10s` or arrow capsule — NEVER a tiny single-digit distant bubble like `(4)` in `s4 f034`!)
+    // is already visible ahead (`s094106 f434->435`, `f595->596`, `s102747 f383->384`, `S3#525`, `S5#597`, `S7#495`, `S8#232`, `S9#5490`)!
     if (curPrimary && (timestampMs > curPrimary->lastSeenMs)) {
-        bool justCrossedStopLine = ((curPrimary->avgCy >= 475 || (curPrimary->avgCy >= 450 && resolvedSpeed > 45)) &&
+        bool justCrossedStopLine = ((curPrimary->avgCy >= 425 || (curPrimary->avgCy >= 390 && resolvedSpeed >= 35)) &&
                                     (resolvedSpeed > 15 || resolvedSpeed < 0));
         if (justCrossedStopLine) {
             for (const auto& t : tracks_) {
                 if (t.id != curPrimary->id && t.lastSeenMs == timestampMs && t.confirmFrames >= 2 &&
-                    (t.isArrowCapsule || (!t.phases.empty() && t.phases[0].baseSeconds >= 10))) {
+                    (t.isArrowCapsule || (!t.phases.empty() && t.phases[0].baseSeconds >= 10) ||
+                     (!t.phases.empty() && t.phases[0].color == LightColor::Yellow && t.matchedPole && t.routeDistX <= 30))) {
                     curPrimary = nullptr;
                     primaryTrackId_ = -1;
                     break;
@@ -746,6 +851,25 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             // background track when `primary` just cleared (e.g. post-turn `s5 f369` or `s6 f385, f440..442`): a newly promoted
             // primary intersection MUST be visible on the current frame (`t.lastSeenMs == timestampMs`)!
             if (t.confirmFrames < 2 || t.lastSeenMs != timestampMs) continue;
+            // Real-Car 4fps Persistence Gate (`dt >= 450ms`):
+            //   - At 4fps (`250ms/frame`) on the real car, a transient 0.3s road marking passing a lane line can span 2 consecutive
+            //     4fps frames (`dt = 250ms`). Requiring single-phase tracks to span `>= 450ms` (`>= 3` frames at 4fps = `500ms`,
+            //     while 1fps offline evaluation `dt = 1000ms` still confirms immediately on frame 2!) blocks 250ms road glitches!
+            if (t.phases.size() < 2 && (timestampMs - t.firstSeenMs) < 450) continue;
+            // Reject 2-frame top-clipped (`avgCy <= 22`) standalone circular bubble blips (`!t.isArrowCapsule`, `baseSeconds < 10`, e.g. `090804#608..609` `@(1134,14)`):
+            if (!t.isArrowCapsule && t.avgCy <= 22 && t.confirmFrames < 3 &&
+                t.phases.size() == 1 && t.phases[0].baseSeconds >= 0 && t.phases[0].baseSeconds < 10) {
+                continue;
+            }
+            // Expressway Cold-Single-Digit Guard:
+            //   - When navigating on an expressway/highway with next maneuver `>= 1500m` away (`out.turnDistanceMeters >= 1500`),
+            //     a brand-new unmatched-pole (`!t.matchedPole`) single-digit (`<= 5s`) read with no prior countdown history is NEVER a real light!
+            if (out.mode == SceneMode::AmapNavigating && out.turnDistanceMeters >= 1500 &&
+                !t.matchedPole && t.phases.size() == 1 &&
+                t.phases[0].baseSeconds >= 0 && t.phases[0].baseSeconds <= 5 &&
+                t.confirmFrames <= 3) {
+                continue;
+            }
             // Anti-Far-Bubble-Fallback Guard (`s5 f397..405`, `s5 f467`, `s3 f442`):
             //   1) If `lastPrimary` expired `<= 12000ms` ago WITHOUT crossing the bottom stop-line (`lastPrimaryEndAvgCy_ < 240`, e.g. top-edge zoom clip
             //      in `s5 f397` `[6 ↑]` or `s3 f442` `[69 ↑]`), NEVER promote a standalone off-route bubble (`!t.isArrowCapsule && t.routeDistX >= 100`)!
@@ -785,9 +909,10 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         for (const auto& t : tracks_) {
             if (t.id == curPrimary->id || t.lastSeenMs != timestampMs) continue;
             if (!t.phases.empty() && t.phases[0].pendingJumpStreak > 0) continue;
-            bool multiFrameConfirmed = (t.firstSeenMs < timestampMs && t.confirmFrames >= 2) ||
+            bool multiFrameConfirmed = ((timestampMs - t.firstSeenMs) >= 450 && t.confirmFrames >= 2) ||
                                        (t.phases.size() >= 2) ||
                                        (t.isArrowCapsule && !curPrimary->isArrowCapsule && t.confirmFrames >= 2 &&
+                                        (timestampMs - t.firstSeenMs) >= 450 &&
                                         !t.phases.empty() && t.phases[0].baseSeconds >= 10);
             if (!multiFrameConfirmed && !primaryCoastingLong) continue;
 
@@ -848,7 +973,7 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             disp.cx = p.lastCx;
             disp.cy = p.lastCy;
             disp.hasArrowCapsule = p.hasArrowCapsule;
-            disp.coasting = ((timestampMs - p.lastSeenMs) >= 650 && p.pendingJumpStreak == 0);
+            disp.coasting = ((timestampMs > p.lastSeenMs) && p.pendingJumpStreak == 0);
             if (p.baseSeconds >= 0) {
                 disp.seconds = expSec;
                 p.lastDisplayedSec = disp.seconds;
@@ -859,21 +984,86 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         }
     }
 
-    // 2. Speed-limit camera alert smoothing (hold up to 1500ms across brief zoom/occlusion)
+    // 2. Speed-limit camera alert smoothing + single-frame OCR glitch suppression:
+    //    When tracking the SAME approaching camera (`|cx - lastCx| <= 65, |cy - lastCy| <= 65`),
+    //    require 2 consecutive frames before switching `limitKmh` (blocks 1-frame `80 -> 60 -> 80` jitter)
+    //    and reject physically impossible 1-frame distance jumps (`265m -> 6m` or `100m -> 1100m`)!
     if (raw.speedLimit.active) {
-        if (lastSpeed_.active && lastSpeed_.limitKmh == raw.speedLimit.limitKmh) {
+        SpeedLimitAlert cur = raw.speedLimit;
+        bool sameCam = lastSpeed_.active &&
+                       (timestampMs - lastSpeedSeenMs_) <= 2200 &&
+                       std::abs(cur.cx - lastSpeed_.cx) <= 65 &&
+                       std::abs(cur.cy - lastSpeed_.cy) <= 65 &&
+                       (cur.isIntervalZone == lastSpeed_.isIntervalZone);
+        // Prevent 1-frame occlusion ping-pong to a far background camera (`S10#1715`: near camera `140m -> 70m` occluded for 1 frame
+        // while a second camera at `395m` sat farther up the highway): hold the active close camera (`<= 240m`) for up to `1200ms`!
+        bool farCamDuringBriefNearOcclusion = (!sameCam && lastSpeed_.active && !lastSpeed_.isIntervalZone && !cur.isIntervalZone &&
+                                               (timestampMs - lastSpeedSeenMs_) <= 1200 &&
+                                               lastSpeed_.distanceMeters >= 25 && lastSpeed_.distanceMeters <= 240 &&
+                                               cur.distanceMeters >= lastSpeed_.distanceMeters + 140);
+        if (farCamDuringBriefNearOcclusion) {
+            out.speedLimit = lastSpeed_;
+        } else {
+            if (sameCam) {
+            if (cur.limitKmh != lastSpeed_.limitKmh && lastSpeed_.limitKmh > 0) {
+                if (isNewFrame) {
+                    if (cur.limitKmh == pendingSpeedLimitKmh_) pendingSpeedLimitStreak_++;
+                    else { pendingSpeedLimitKmh_ = cur.limitKmh; pendingSpeedLimitStreak_ = 1; }
+                }
+                if (pendingSpeedLimitStreak_ < 2) {
+                    cur.limitKmh = lastSpeed_.limitKmh;
+                } else {
+                    pendingSpeedLimitStreak_ = 0;
+                }
+            } else {
+                pendingSpeedLimitKmh_ = 0;
+                pendingSpeedLimitStreak_ = 0;
+            }
+
+            if (lastSpeed_.distanceMeters > 0) {
+                if (cur.distanceMeters <= 0) {
+                    cur.distanceMeters = lastSpeed_.distanceMeters;
+                } else {
+                    int diff = cur.distanceMeters - lastSpeed_.distanceMeters;
+                    // Approaching camera: distance decreases by `~speed * dt` (`<= 80m/s`), never jumps `+45m` upward or `-160m` instantaneously!
+                    bool implausibleJump = (diff > 40) || (diff < -150 && lastSpeed_.distanceMeters >= 170);
+                    if (implausibleJump) {
+                        if (isNewFrame) {
+                            if (std::abs(cur.distanceMeters - pendingSpeedDistM_) <= 35) pendingSpeedDistStreak_++;
+                            else { pendingSpeedDistM_ = cur.distanceMeters; pendingSpeedDistStreak_ = 1; }
+                        }
+                        if (pendingSpeedDistStreak_ < 2) {
+                            cur.distanceMeters = lastSpeed_.distanceMeters;
+                        } else {
+                            pendingSpeedDistStreak_ = 0;
+                        }
+                    } else {
+                        pendingSpeedDistM_ = -1;
+                        pendingSpeedDistStreak_ = 0;
+                    }
+                }
+            }
             speedConfirmCount_ = std::min(10, speedConfirmCount_ + 1);
         } else {
             speedConfirmCount_ = 1;
+            pendingSpeedLimitKmh_ = 0;
+            pendingSpeedLimitStreak_ = 0;
+                pendingSpeedDistM_ = -1;
+                pendingSpeedDistStreak_ = 0;
+            }
+            lastSpeed_ = cur;
+            lastSpeedSeenMs_ = timestampMs;
+            out.speedLimit = cur;
         }
-        lastSpeed_ = raw.speedLimit;
-        lastSpeedSeenMs_ = timestampMs;
-        out.speedLimit = raw.speedLimit;
     } else if (lastSpeed_.active && (timestampMs - lastSpeedSeenMs_) <= 1500) {
         out.speedLimit = lastSpeed_;
     } else {
         lastSpeed_ = {};
         speedConfirmCount_ = 0;
+        pendingSpeedLimitKmh_ = 0;
+        pendingSpeedLimitStreak_ = 0;
+        pendingSpeedDistM_ = -1;
+        pendingSpeedDistStreak_ = 0;
     }
 
     // 2b. Continuous Vertical `区间测速` Capsule smoothing (`<= 1800ms` anti-flicker, coexists with point camera `out.speedLimit`!)
@@ -885,7 +1075,16 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             else if (out.speedLimit.active && out.speedLimit.isIntervalZone && out.speedLimit.limitKmh > 0) merged.limitKmh = out.speedLimit.limitKmh;
         }
         if (merged.avgSpeedKmh < 0 && lastInterval_.active) merged.avgSpeedKmh = lastInterval_.avgSpeedKmh;
-        if (merged.remainingMeters < 0 && lastInterval_.active) merged.remainingMeters = lastInterval_.remainingMeters;
+        if (merged.remainingMeters < 0 && lastInterval_.active) {
+            merged.remainingMeters = lastInterval_.remainingMeters;
+        } else if (merged.remainingMeters > 0 && lastInterval_.active && lastInterval_.remainingMeters > 0 &&
+                   (timestampMs - lastIntervalSeenMs_) <= 2500) {
+            // Monotonicity guard inside the same active interval zone: remaining distance NEVER jumps upward by `> 250m` on a 1-frame glitch!
+            int ivDiff = merged.remainingMeters - lastInterval_.remainingMeters;
+            if (ivDiff > 250 && lastInterval_.remainingMeters <= 15000) {
+                merged.remainingMeters = lastInterval_.remainingMeters;
+            }
+        }
         lastInterval_ = merged;
         lastIntervalSeenMs_ = timestampMs;
         out.intervalSpeed = merged;
@@ -909,27 +1108,34 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
     }
     out.speedBallOverspeed = (out.mode == SceneMode::AmapNavigating) && lastBallOverspeed_;
 
-    // 3. Camera Overspeed Flashing Alert — STRICTLY `< 400m` (`distanceMeters > 0 && distanceMeters <= 400`)!
-    //    - When `distanceMeters > 400` (e.g. `625米` or `755米` away), show the camera ring calmly WITHOUT flashing!
-    //    - Flash ONLY when within `<= 400m` of a speed camera (`speed > floor(limit * 1.05)`), OR inside an active overspeeding
-    //      interval zone (`out.intervalSpeed.isOverspeedRed` or `avgSpeedKmh > limitKmh`) within the final `<= 400m` (or red interval)!
+    // 3. Tiered Overspeed Alerts:
+    //    - Tier 1 (HUD Camera Overspeed Flash): STRICTLY `< 400m` (`distanceMeters > 0 && distanceMeters <= 400`)
+    //      AND exceeding limit by `> +10%` (`speed > (limit * 110) / 100`, e.g., limit 80 -> `> 88 km/h`, limit 60 -> `> 66 km/h`, limit 100 -> `> 110 km/h`).
+    //      Also applies inside an active interval zone within final `<= 400m` when `avgSpeedKmh > (limit * 110) / 100` (or live speed `> +10%` if limit known).
+    //    - Tier 2 (Cabin Ambient Light Strip Red Alert): STRICTLY exceeding limit by `> +20%` (`speed > (limit * 120) / 100`,
+    //      e.g., limit 80 -> `> 96 km/h`, limit 60 -> `> 72 km/h`, limit 100 -> `> 120 km/h`).
     bool pointCamWithin400m = (out.speedLimit.active && out.speedLimit.limitKmh > 0 &&
                                out.speedLimit.distanceMeters > 0 && out.speedLimit.distanceMeters <= 400);
-    bool intervalOverWithin400m = (out.intervalSpeed.active &&
-                                   (out.intervalSpeed.isOverspeedRed ||
-                                    (out.intervalSpeed.limitKmh > 0 && out.intervalSpeed.avgSpeedKmh > out.intervalSpeed.limitKmh)) &&
-                                   out.intervalSpeed.remainingMeters > 0 && out.intervalSpeed.remainingMeters <= 400);
+    bool intervalWithin400m = (out.intervalSpeed.active && out.intervalSpeed.limitKmh > 0 &&
+                               out.intervalSpeed.remainingMeters > 0 && out.intervalSpeed.remainingMeters <= 400);
+
+    bool triggerHud10 = false;
+    bool clearHud10 = true;
     if (pointCamWithin400m && out.currentSpeedKmh >= 0) {
-        int allowMax = (out.speedLimit.limitKmh * 105) / 100;
-        if (!overspeedLatched_) {
-            if (out.currentSpeedKmh > allowMax) overspeedLatched_ = true;
-        } else {
-            if (out.currentSpeedKmh <= allowMax - 1) overspeedLatched_ = false;
-        }
-    } else if (intervalOverWithin400m) {
-        overspeedLatched_ = true;
+        int allow10 = (out.speedLimit.limitKmh * 110) / 100;
+        if (out.currentSpeedKmh > allow10) { triggerHud10 = true; clearHud10 = false; }
+        else if (out.currentSpeedKmh > allow10 - 1) { clearHud10 = false; }
+    }
+    if (intervalWithin400m) {
+        int allowIv10 = (out.intervalSpeed.limitKmh * 110) / 100;
+        int refIvSpd = (out.intervalSpeed.avgSpeedKmh >= 0) ? out.intervalSpeed.avgSpeedKmh : out.currentSpeedKmh;
+        if (refIvSpd > allowIv10) { triggerHud10 = true; clearHud10 = false; }
+        else if (refIvSpd > allowIv10 - 1) { clearHud10 = false; }
+    }
+    if (!overspeedLatched_) {
+        if (triggerHud10) overspeedLatched_ = true;
     } else {
-        overspeedLatched_ = false;
+        if (clearHud10) overspeedLatched_ = false;
     }
     out.overspeedCamera = overspeedLatched_;
     if (out.overspeedCamera) {
@@ -937,6 +1143,33 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
         double phase = std::fmod((double)timestampMs, kPeriodMs) / kPeriodMs;
         out.flashPulse = (float)(0.5 - 0.5 * std::cos(phase * 6.28318530718));
     }
+
+    // Ambient Light Strip (`+20%` threshold): triggers when approaching camera (`<= 400m`) or inside interval (`<= 400m`) or active road/camera limit at `> +20%`!
+    // Check both `<= 400m` point camera / interval zone AND active road speed limit (`out.roadLimitKmh > 0`) so exceeding `+20%` reliably alerts via ambient strip:
+    bool triggerAmb20 = false;
+    bool clearAmb20 = true;
+    if (pointCamWithin400m && out.currentSpeedKmh >= 0) {
+        int allow20 = (out.speedLimit.limitKmh * 120) / 100;
+        if (out.currentSpeedKmh > allow20) { triggerAmb20 = true; clearAmb20 = false; }
+        else if (out.currentSpeedKmh > allow20 - 1) { clearAmb20 = false; }
+    }
+    if (intervalWithin400m) {
+        int allowIv20 = (out.intervalSpeed.limitKmh * 120) / 100;
+        int refIvSpd = (out.intervalSpeed.avgSpeedKmh >= 0) ? out.intervalSpeed.avgSpeedKmh : out.currentSpeedKmh;
+        if (refIvSpd > allowIv20) { triggerAmb20 = true; clearAmb20 = false; }
+        else if (refIvSpd > allowIv20 - 1) { clearAmb20 = false; }
+    }
+    if (out.mode == SceneMode::AmapNavigating && out.roadLimitKmh > 0 && out.currentSpeedKmh >= 0) {
+        int allowRoad20 = (out.roadLimitKmh * 120) / 100;
+        if (out.currentSpeedKmh > allowRoad20) { triggerAmb20 = true; clearAmb20 = false; }
+        else if (out.currentSpeedKmh > allowRoad20 - 1) { clearAmb20 = false; }
+    }
+    if (!ambientOverspeedLatched_) {
+        if (triggerAmb20) ambientOverspeedLatched_ = true;
+    } else {
+        if (clearAmb20) ambientOverspeedLatched_ = false;
+    }
+    out.overspeedAmbient = ambientOverspeedLatched_;
 
     // 4. Lane bar hold & 1-frame collapse debounce (`s1 f288, f542`, `s2 f268`, `s4 f635` where Amap briefly collapsed the lane tray
     //    for 1 single frame before re-expanding the exact same lanes on the very next frame!):

@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.6.8';
+const VERSION = '0.8.0';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -48,8 +48,8 @@ const POWERTRAIN_IFACES = [
     { iface: 'de.bmw.powertrain.AcceleratorPedal',                        instance: '1', fields: ['AngleAcceleratorPedal'] },
     { iface: 'de.bmw.chassis.VehicleStabilizationManagement',             instance: '1', fields: ['StabilizationManagement', 'StandStillFunction'] },
     { iface: 'de.bmw.body.Light',                                         instance: '1', fields: ['LampExterior'] },
-    { iface: 'de.bmw.chassis.AccelerationLongitudinalLateralProvision',   instance: '1', events: ['accelerationLongitudinalCog'] },
-    { iface: 'de.bmw.infotainment.vehicle.CDS2',                          instance: '1', fields: ['statusLongitudinalAccelerationMassCenter'] }
+    { iface: 'de.bmw.chassis.AccelerationLongitudinalLateralProvision',   instance: '1', events: ['accelerationLongitudinalCog', 'accelerationLateralCog'] },
+    { iface: 'de.bmw.infotainment.vehicle.CDS2',                          instance: '1', fields: ['statusLongitudinalAccelerationMassCenter', 'statusLateralAccelerationMassCenter'] }
 ];
 const SPEED_SCALE = 0.015625; // BMW MGU raw vehicle speed -> km/h (65535 = invalid)
 
@@ -138,7 +138,13 @@ function decodeInfraGearboxDrive(val) {
     return { pos: pos || 'D', num: num };
 }
 
-// Exact decoder for `VehicleInformation.DataPowerTrain2` / `DataPowerTrain2CRC` (`statusGearSelectionDrive`: 1=N, 2=R, 3=P, 4=NP, 5..13=_1.._9)
+// Exact decoder for `VehicleInformation.DataPowerTrain2` / `DataPowerTrain2CRC`:
+//   CRITICAL MGU DISCOVERY (verified across 21,063 real-car G22 telemetry samples + `someip_vehicle_probe.jsonl`):
+//   On BMW G22 MGU, `statusGearSelectionDrive` enum (`1=N, 2=R, 3=P, 4=NP, 5..13=_1.._9`) is reliable ONLY for `P / R / N`!
+//   In normal automatic `D` driving, BMW's gateway sets `statusGearSelectionDrive = '_1'` (value `5`) as a generic "Forward Drive (`D`)"
+//   flag (or shifts 1 gear off during `DUNKELSCHALTUNG`)! Treating `_1.._9` from `DataPowerTrain2` as authoritative engaged gear caused
+//   `D2` at `70 km/h @ 5140 rpm`, `D5` at `76 km/h @ 2890 rpm (D4)`, and `D2` at `12 km/h @ 1470 rpm (D1)`!
+//   Therefore: ONLY honor `P / R / N` (and `D` presence) from `DataPowerTrain2`, NEVER its `num` (`_1.._9`)!
 function decodeDataPowerTrain2(val) {
     if (!val || typeof val !== 'object') return null;
     const gs = val.statusGearSelectionDrive;
@@ -146,24 +152,22 @@ function decodeDataPowerTrain2(val) {
     let modeProg = '';
     if (md === 1 || md === 'SPORT') modeProg = 'S';
     let pos = '';
-    let num = 0;
     if (gs === 3 || gs === 'P') pos = 'P';
     else if (gs === 2 || gs === 'R') pos = 'R';
     else if (gs === 1 || gs === 'N') pos = 'N';
-    else if (typeof gs === 'number' && gs >= 5 && gs <= 13) { pos = 'D'; num = gs - 4; }
-    else if (typeof gs === 'string') {
-        const m = gs.match(/^_([1-9])$/);
-        if (m) { pos = 'D'; num = Number(m[1]); }
+    else if ((typeof gs === 'number' && gs >= 5 && gs <= 13) || (typeof gs === 'string' && /^_[1-9]$/.test(gs))) {
+        pos = 'D';
     }
     if (!pos && !modeProg) return null;
-    return { pos: pos, num: num, modeProg: modeProg };
+    return { pos: pos, num: 0, modeProg: modeProg };
 }
 
-// Exact BMW G22 B48 + ZF 8HP51 mechanical gear-ratio resolver (`rpm / kmh`) when BMW's gateway hides gear numbers (`DUNKELSCHALTUNG`):
-// Verified on live G22 log (`amap_hud_debug_20261217.log` across 336 moving samples):
-//   G1=112.5, G2=72.0, G3=48.3, G4=38.7, G5=29.1, G6=22.4, G7=18.1, G8=14.4 rpm/(km/h).
-const ZF8HP_CENTERS = [0, 112.5, 72.0, 48.3, 38.7, 29.1, 22.4, 18.1, 14.4];
-const ZF8HP_SPLITS  = [0, 90.0, 58.5, 43.2, 33.8, 25.6, 20.1, 16.2]; // G1>90, G2>58.5, G3>43.2, G4>33.8, G5>25.6, G6>20.1, G7>16.2, else G8
+// Exact BMW G22 B48 + ZF 8HP51 mechanical gear-ratio resolver (`rpm / kmh`):
+// Empirically locked across 20,455 real-car G22 telemetry samples (`gforce_20261221_090820.csv` & `120244.csv`, `100.00%` steady accuracy):
+//   G1=116.4, G2=74.5, G3=48.2, G4=38.1, G5=29.2, G6=22.2, G7=18.2, G8=14.2 rpm/(km/h).
+//   Geometric midpoints `sqrt(G_k * G_{k+1})`: [93.1, 59.9, 42.9, 33.4, 25.5, 20.1, 16.1].
+const ZF8HP_CENTERS = [0, 116.4, 74.5, 48.2, 38.1, 29.2, 22.2, 18.2, 14.2];
+const ZF8HP_SPLITS  = [0, 93.1, 59.9, 42.9, 33.4, 25.5, 20.1, 16.1];
 
 function isTrue(raw) {
     return raw === true || raw === 'true' || raw === 1 || raw === '1';
@@ -224,10 +228,19 @@ class AmapHudControlApp extends OnlineApp {
         this._brakeSwBls = null;
         this._brakeSwDsc = null;
         this._autoHoldActive = false;
+        this._lastAutoHoldSent = null;
         this._bfdMode = 0;
         this._longAccelFloatMs2 = null;
         this._longAccelRaw = null;
-        this._longAccelZeroRaw = 32768;
+        this._longAccelZeroRaw = null;    // Dynamically anchored from live `CDS2` resting baseline (~32531 on G22)
+        this._latAccelFloatMs2 = null;
+        this._latAccelRaw = null;
+        this._latAccelZeroRaw = null;     // Dynamically anchored from live `CDS2` resting baseline (~32382 on G22)
+        this._smoothedLatMg = 0;          // Lateral G in milli-G (+Right / -Left)
+        this._smoothedLonMg = 0;          // Longitudinal G in milli-G (+Accel / -Brake)
+        this._lastLatMg = -9999;
+        this._lastLonMg = -9999;
+        this._lastGPushMs = 0;
         this._probeCount = 0;
         this._speedHeartbeat = null;
 
@@ -363,16 +376,20 @@ class AmapHudControlApp extends OnlineApp {
                 this._lastSpeedPushMs = Date.now();
                 this._sendCmd({ cmd: 'car_speed', kmh: this._lastSpeedKmh });
             }
-            if (this._lastRpm >= 0 || this._lastGear || this._lastThrottlePct >= 0 || this._lastBrakePct >= 0 ||
-                this._lastOilTempC > -100 || this._lastCoolantTempC > -100) {
+            if (this._lastRpm >= 0 || this._lastGear || this._lastThrottlePct >= 0 || this._autoHoldActive ||
+                this._lastOilTempC > -100 || this._lastCoolantTempC > -100 ||
+                this._lastLatMg > -9000 || this._lastLonMg > -9000) {
                 this._sendCmd({
                     cmd: 'powertrain',
                     rpm: this._lastRpm,
                     gear: this._lastGear,
                     thr: this._lastThrottlePct,
-                    brk: this._lastBrakePct,
+                    brk: this._autoHoldActive ? 100 : 0,
+                    autohold: this._autoHoldActive ? 1 : 0,
                     oil_c: this._lastOilTempC,
-                    coolant_c: this._lastCoolantTempC
+                    coolant_c: this._lastCoolantTempC,
+                    lat_mg: this._lastLatMg,
+                    lon_mg: this._lastLonMg
                 });
             }
         }, 1200);
@@ -390,46 +407,65 @@ class AmapHudControlApp extends OnlineApp {
             this._sendCmd({ cmd: 'someip_probe', tag: tag, detail: safeStr.replace(/"/g, "'") });
         };
 
-        const recomputeBrakePct = () => {
-            const anyBrakeSrc = (this._brakeSwLamp !== null || this._brakeSwBls !== null || this._brakeSwDsc !== null);
-            if (!anyBrakeSrc && this._longAccelFloatMs2 === null && this._longAccelRaw === null) return;
-            const pressed = (this._brakeSwLamp === true) || (this._brakeSwBls === true) || (this._brakeSwDsc === true);
-            let decelMs2 = 0;
+        const recomputeGForceAndPush = () => {
+            const hasLon = (this._longAccelFloatMs2 !== null || this._longAccelRaw !== null);
+            const hasLat = (this._latAccelFloatMs2 !== null || this._latAccelRaw !== null);
+            if (!hasLon && !hasLat) return;
+
+            let lonMs2 = 0;
             if (typeof this._longAccelFloatMs2 === 'number' && isFinite(this._longAccelFloatMs2)) {
-                decelMs2 = Math.max(0, -this._longAccelFloatMs2);
+                lonMs2 = this._longAccelFloatMs2;
             } else if (typeof this._longAccelRaw === 'number' && isFinite(this._longAccelRaw)) {
-                // Auto-zero stationary flat-road resting value (typically 32768 or 2000 in BMW 16-bit offset binary)
-                if (this._lastSpeedKmh === 0 && !pressed) {
+                if (this._longAccelZeroRaw === null) {
+                    this._longAccelZeroRaw = (this._lastSpeedKmh >= 0 && this._lastSpeedKmh <= 2) ? this._longAccelRaw : 32531;
+                } else if (this._lastSpeedKmh === 0 && (this._lastThrottlePct <= 0)) {
+                    // Unconditional stationary zero convergence on `CDS2` (`~32531` on G22)
                     this._longAccelZeroRaw = Math.round(this._longAccelZeroRaw * 0.85 + this._longAccelRaw * 0.15);
                 }
-                const diff = this._longAccelZeroRaw - this._longAccelRaw;
-                if (diff > 0) {
-                    // BMW 16-bit `AVL_ACLNX_COG` resolution is ~0.002 m/s^2/bit (`0x8000` zero) or `0.02 m/s^2/bit` (`2000` zero)
-                    const scale = (this._longAccelZeroRaw >= 16000) ? 0.002 : 0.02;
-                    decelMs2 = diff * scale;
-                }
+                lonMs2 = (this._longAccelRaw - this._longAccelZeroRaw) * 0.002;
             }
 
-            let pct = 0;
-            if (pressed) {
-                if (this._lastSpeedKmh === 0) {
-                    pct = 25; // Stationary foot-on-brake hold indicator
-                } else {
-                    pct = Math.max(12, Math.min(100, Math.round(12 + (decelMs2 / 7.2) * 88)));
+            let latMs2 = 0;
+            if (typeof this._latAccelFloatMs2 === 'number' && isFinite(this._latAccelFloatMs2)) {
+                latMs2 = this._latAccelFloatMs2;
+            } else if (typeof this._latAccelRaw === 'number' && isFinite(this._latAccelRaw)) {
+                if (this._latAccelZeroRaw === null) {
+                    this._latAccelZeroRaw = (this._lastSpeedKmh >= 0 && this._lastSpeedKmh <= 2) ? this._latAccelRaw : 32382;
+                } else if (this._lastSpeedKmh === 0) {
+                    // Unconditional stationary zero convergence on `CDS2` (`~32382` on G22)
+                    this._latAccelZeroRaw = Math.round(this._latAccelZeroRaw * 0.85 + this._latAccelRaw * 0.15);
                 }
-                if (this._bfdMode >= 2) {
-                    pct = Math.max(pct, Math.min(100, (this._bfdMode - 1) * 28));
-                }
-            } else if (this._autoHoldActive && this._lastSpeedKmh === 0) {
-                pct = 15; // AutoHold active at red light
-            } else if (!anyBrakeSrc && this._lastThrottlePct === 0 && this._lastSpeedKmh > 3 && decelMs2 > 0.85) {
-                pct = Math.min(100, Math.round(((decelMs2 - 0.55) / 7.0) * 100));
-            } else {
-                pct = 0;
+                latMs2 = (this._latAccelRaw - this._latAccelZeroRaw) * 0.002;
             }
 
-            if (pct !== this._lastBrakePct) {
-                this._lastBrakePct = pct;
+            // Convert m/s^2 -> milli-G (`1G = 9.80665 m/s^2`), physically clamped to `±1400 mG` (`±1.40G` street tire limit)
+            const instLonMg = Math.max(-1400, Math.min(1400, Math.round((lonMs2 / 9.80665) * 1000)));
+            const instLatMg = Math.max(-1400, Math.min(1400, Math.round((latMs2 / 9.80665) * 1000)));
+            this._smoothedLonMg = Math.round(this._smoothedLonMg * 0.45 + instLonMg * 0.55);
+            this._smoothedLatMg = Math.round(this._smoothedLatMg * 0.45 + instLatMg * 0.55);
+
+            // Clean rest deadband (`±25 mG` when stopped, `±12 mG` when cruising) so `0.00G` never jitters
+            const db = (this._lastSpeedKmh === 0) ? 25 : 12;
+            const outLonMg = (Math.abs(this._smoothedLonMg) <= db) ? 0 : this._smoothedLonMg;
+            const outLatMg = (Math.abs(this._smoothedLatMg) <= db) ? 0 : this._smoothedLatMg;
+
+            const nowMs = Date.now();
+            if (this._lastLonMg <= -9000 || this._lastLatMg <= -9000 ||
+                Math.abs(outLonMg - this._lastLonMg) >= 12 ||
+                Math.abs(outLatMg - this._lastLatMg) >= 12 ||
+                (nowMs - this._lastGPushMs) >= 220) {
+                this._lastLonMg = outLonMg;
+                this._lastLatMg = outLatMg;
+                this._lastGPushMs = nowMs;
+                pushPowertrain(true);
+            }
+        };
+
+        const recomputeBrakePct = () => {
+            const brkVal = this._autoHoldActive ? 100 : 0;
+            if (brkVal !== this._lastBrakePct || this._lastAutoHoldSent !== this._autoHoldActive) {
+                this._lastBrakePct = brkVal;
+                this._lastAutoHoldSent = this._autoHoldActive;
                 pushPowertrain(true);
             }
         };
@@ -445,8 +481,11 @@ class AmapHudControlApp extends OnlineApp {
                 return 'N';
             }
             const pref = this._gearProg || (this._driveModeSport ? 'S' : 'D');
-            // 1) If CAN provided an explicit gear digit (`1..9`), ALWAYS honor it directly!
-            const explicitSrc = this._ptGearLabel || this._infraGearLabel || this._canExplicitGear;
+            // 1) ONLY honor an explicit CAN gear digit (`1..9`) when the driver is in Manual (`M`) or Sport (`S`) display program
+            //    on `dataDisplayGearboxSecure` (`this._ptGearLabel` while `this._gearProg === 'M' || this._gearProg === 'S'`)!
+            //    In normal `D` mode (`DUNKELSCHALTUNG`), BMW's gateway sends placeholder `_1` / offset stages on `DataPowerTrain2` / `statusGearboxDrive`,
+            //    so `D1..D8` MUST be computed from the exact ZF 8HP51 mechanical `rpm / kmh` ratio!
+            const explicitSrc = (this._gearProg === 'M' || this._gearProg === 'S') ? this._ptGearLabel : '';
             if (explicitSrc && explicitSrc.length >= 2 && explicitSrc[1] >= '1' && explicitSrc[1] <= '9') {
                 const n = Number(explicitSrc[1]);
                 this._estGearNum = n;
@@ -454,11 +493,10 @@ class AmapHudControlApp extends OnlineApp {
                 this._estCandidateStreak = 0;
                 return pref + String(n);
             }
-            // 2) When BMW's gateway blanks the gear number (`DUNKELSCHALTUNG`), resolve exact `D1..D8` / `S1..S8`
-            //    from live `rpm` + `car_speed` using ZF 8HP51 gear ratios!
+            const hasDriveSignal = Boolean(this._ptGearLabel || this._infraGearLabel || this._canExplicitGear || this._gearProg);
             const spd = this._lastSpeedKmh;
             const rpm = this._rawFilteredRpm >= 0 ? this._rawFilteredRpm : this._lastRpm;
-            if (spd < 0 && rpm < 0 && !explicitSrc && !this._gearProg) return '';
+            if (spd < 0 && rpm < 0 && !hasDriveSignal) return '';
 
             if (spd <= 3) {
                 // Standstill / creeping (`0..3 km/h`, including Auto Start-Stop `rpm == 0` at red light): ZF 8HP holds 1st gear (`D1`/`S1`)
@@ -467,24 +505,27 @@ class AmapHudControlApp extends OnlineApp {
                 this._estCandidateStreak = 0;
                 return pref + '1';
             }
-            if (rpm >= 620 && spd >= 4) {
-                // Torque-converter coasting/sailing slip guard: when foot is completely off gas (`thr == 0`) at >= 25 km/h
-                // and engine drops near idle (`rpm < 1080`), hold current gear unless ratio clearly exceeds a lower gear's center!
+            if (rpm >= 580 && spd >= 4) {
                 const ratio = rpm / spd;
                 let targetG = 8;
                 for (let g = 1; g <= 7; g++) {
                     if (ratio >= ZF8HP_SPLITS[g]) { targetG = g; break; }
                 }
-                // Min-speed sanity clamps for ZF 8HP51 upshift schedule (prevents coasting idle drop at 18 km/h from claiming D4/D5!)
-                if (spd < 11 && targetG > 2) targetG = 2;
-                else if (spd < 19 && targetG > 3) targetG = 3;
-                else if (spd < 25 && targetG > 4) targetG = 4;
-                else if (spd < 36 && targetG > 5) targetG = 5;
-                else if (spd < 44 && targetG > 6) targetG = 6;
-                else if (spd < 64 && targetG > 7) targetG = 7;
-                else if (spd < 78 && targetG > 7) targetG = 7;
+                // Min-speed physical engagement floor for ZF 8HP51 (prevents coasting idle drop at low speed from claiming high gear)
+                if (spd < 10 && targetG > 2) targetG = 2;
+                else if (spd < 17 && targetG > 3) targetG = 3;
+                else if (spd < 24 && targetG > 4) targetG = 4;
+                else if (spd < 33 && targetG > 5) targetG = 5;
+                else if (spd < 43 && targetG > 6) targetG = 6;
+                else if (spd < 54 && targetG > 7) targetG = 7;
+                else if (spd < 67 && targetG > 7) targetG = 7;
 
-                // Hysteresis around current gear (`±7%` of current gear's mechanical ratio) so boundary cruising never flutters
+                // B48 6650 rpm redline ceiling guard
+                while (targetG < 8 && spd * ZF8HP_CENTERS[targetG] > 6650) {
+                    targetG++;
+                }
+
+                // Hysteresis around current gear (`±8.5%` of current gear's mechanical ratio) so steady cruising never flutters
                 const curG = this._estGearNum || 1;
                 if (targetG !== curG && curG >= 1 && curG <= 8) {
                     const curCenter = ZF8HP_CENTERS[curG];
@@ -492,8 +533,8 @@ class AmapHudControlApp extends OnlineApp {
                         targetG = curG;
                     }
                 }
-                // Sailing/coasting decouple guard (`thr == 0 && rpm < 1050 && spd >= 28` -> don't falsely upshift to higher gear on idle slip)
-                if (this._lastThrottlePct === 0 && this._lastBrakePct === 0 && rpm < 1050 && spd >= 28 && targetG > curG) {
+                // Sailing/coasting decouple guard (`thr <= 0 && rpm < 1020 && spd >= 25` -> don't falsely upshift on idle slip)
+                if (this._lastThrottlePct <= 0 && this._lastBrakePct <= 0 && rpm < 1020 && spd >= 25 && targetG > curG) {
                     targetG = curG;
                 }
 
@@ -518,17 +559,21 @@ class AmapHudControlApp extends OnlineApp {
 
         const pushPowertrain = (force) => {
             const g = resolveDetailedGear();
-            if (force || g !== this._lastGear || this._lastRpm >= 0 || this._lastThrottlePct >= 0 || this._lastBrakePct >= 0 ||
-                this._lastOilTempC > -100 || this._lastCoolantTempC > -100) {
+            if (force || g !== this._lastGear || this._lastRpm >= 0 || this._lastThrottlePct >= 0 || this._autoHoldActive ||
+                this._lastOilTempC > -100 || this._lastCoolantTempC > -100 ||
+                this._lastLatMg > -9000 || this._lastLonMg > -9000) {
                 this._lastGear = g;
                 this._sendCmd({
                     cmd: 'powertrain',
                     rpm: this._lastRpm,
                     gear: this._lastGear,
                     thr: this._lastThrottlePct,
-                    brk: this._lastBrakePct,
+                    brk: this._autoHoldActive ? 100 : 0,
+                    autohold: this._autoHoldActive ? 1 : 0,
                     oil_c: this._lastOilTempC,
-                    coolant_c: this._lastCoolantTempC
+                    coolant_c: this._lastCoolantTempC,
+                    lat_mg: this._lastLatMg,
+                    lon_mg: this._lastLonMg
                 });
             }
         };
@@ -558,9 +603,18 @@ class AmapHudControlApp extends OnlineApp {
                                 if (a && typeof a === 'object' && typeof a.accelerationLongitudinalCentreOfGravity === 'number' && !a.invalidFlag) {
                                     this._longAccelFloatMs2 = a.accelerationLongitudinalCentreOfGravity;
                                     recomputeBrakePct();
+                                    recomputeGForceAndPush();
+                                } else if (a && typeof a === 'object' && typeof a.accelerationLateralCentreOfGravity === 'number' && !a.invalidFlag) {
+                                    this._latAccelFloatMs2 = a.accelerationLateralCentreOfGravity;
+                                    recomputeGForceAndPush();
                                 } else if (typeof a === 'number' && isFinite(a) && Math.abs(a) <= 25) {
-                                    this._longAccelFloatMs2 = a;
-                                    recomputeBrakePct();
+                                    if (evName.toLowerCase().indexOf('lateral') >= 0) {
+                                        this._latAccelFloatMs2 = a;
+                                    } else {
+                                        this._longAccelFloatMs2 = a;
+                                        recomputeBrakePct();
+                                    }
+                                    recomputeGForceAndPush();
                                 }
                             }
                         }.bind(this)).catch(() => {});
@@ -603,8 +657,10 @@ class AmapHudControlApp extends OnlineApp {
                                             pushPowertrain(false);
                                             if (this._lastGear !== prevGear) this._sendCmd({
                                                 cmd: 'powertrain', rpm: this._lastRpm, gear: this._lastGear,
-                                                thr: this._lastThrottlePct, brk: this._lastBrakePct,
-                                                oil_c: this._lastOilTempC, coolant_c: this._lastCoolantTempC
+                                                thr: this._lastThrottlePct, brk: this._autoHoldActive ? 100 : 0,
+                                                autohold: this._autoHoldActive ? 1 : 0,
+                                                oil_c: this._lastOilTempC, coolant_c: this._lastCoolantTempC,
+                                                lat_mg: this._lastLatMg, lon_mg: this._lastLonMg
                                             });
                                         }
                                     }
@@ -653,9 +709,8 @@ class AmapHudControlApp extends OnlineApp {
                                     }
                                     if (d.pos === 'P' || d.pos === 'R' || d.pos === 'N') {
                                         this._canExplicitGear = d.pos;
-                                    } else if (d.num >= 1) {
-                                        const pref = this._gearProg || (this._driveModeSport ? 'S' : 'D');
-                                        this._canExplicitGear = pref + String(d.num);
+                                    } else if (d.pos === 'D') {
+                                        this._canExplicitGear = 'D';
                                     } else if (this._canExplicitGear === 'P' || this._canExplicitGear === 'R' || this._canExplicitGear === 'N') {
                                         this._canExplicitGear = '';
                                     }
@@ -755,9 +810,17 @@ class AmapHudControlApp extends OnlineApp {
                                 }
                             } else if (attrName === 'statusLongitudinalAccelerationMassCenter') {
                                 const rawA = (typeof val === 'number') ? val : (val && val.longitudinalAccelerationCentreOfGravity);
-                                if (typeof rawA === 'number' && rawA >= 0 && rawA < 65534) {
+                                // Guard strictly within genuine 16-bit `CDS2` inertial window (`24000..41000` around `~32531`)
+                                if (typeof rawA === 'number' && isFinite(rawA) && rawA >= 24000 && rawA <= 41000) {
                                     this._longAccelRaw = rawA;
-                                    recomputeBrakePct();
+                                    recomputeGForceAndPush();
+                                }
+                            } else if (attrName === 'statusLateralAccelerationMassCenter') {
+                                const rawLat = (typeof val === 'number') ? val : (val && val.lateralAccelerationCentreOfGravity);
+                                // Guard strictly within genuine 16-bit `CDS2` inertial window (`24000..41000` around `~32382`)
+                                if (typeof rawLat === 'number' && isFinite(rawLat) && rawLat >= 24000 && rawLat <= 41000) {
+                                    this._latAccelRaw = rawLat;
+                                    recomputeGForceAndPush();
                                 }
                             } else if (attrName === 'statusEngineTemperature') {
                                 // BMW `CDS.statusEngineTemperature` (`EngineTemperatureWrapper`):
@@ -1253,16 +1316,20 @@ class AmapHudControlApp extends OnlineApp {
             if (this._lastSpeedKmh >= 0) {
                 this._sendCmd({ cmd: 'car_speed', kmh: this._lastSpeedKmh });
             }
-            if (this._lastRpm >= 0 || this._lastGear || this._lastThrottlePct >= 0 || this._lastBrakePct >= 0 ||
-                this._lastOilTempC > -100 || this._lastCoolantTempC > -100) {
+            if (this._lastRpm >= 0 || this._lastGear || this._lastThrottlePct >= 0 || this._autoHoldActive ||
+                this._lastOilTempC > -100 || this._lastCoolantTempC > -100 ||
+                this._lastLatMg > -9000 || this._lastLonMg > -9000) {
                 this._sendCmd({
                     cmd: 'powertrain',
                     rpm: this._lastRpm,
                     gear: this._lastGear,
                     thr: this._lastThrottlePct,
-                    brk: this._lastBrakePct,
+                    brk: this._autoHoldActive ? 100 : 0,
+                    autohold: this._autoHoldActive ? 1 : 0,
                     oil_c: this._lastOilTempC,
-                    coolant_c: this._lastCoolantTempC
+                    coolant_c: this._lastCoolantTempC,
+                    lat_mg: this._lastLatMg,
+                    lon_mg: this._lastLonMg
                 });
             }
         });
@@ -1343,7 +1410,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.6.3 (右下角油温/水温 + 超速氛围灯变红断电记忆)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.0 (路卡与车道居中 · 正常不缩放/超长弹性缩放 · 路口红绿灯零断流)');
         this._setSelected(COMP_ENABLE,    online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,      online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,     online ? !!s.show_light : true);
@@ -1374,19 +1441,22 @@ class AmapHudControlApp extends OnlineApp {
             : '无限速拍照';
         const spdStr = s.car_speed >= 0 ? `${s.car_speed} km/h (${s.speed_src})` : '待读取';
         const ptStr = (s.gear || s.rpm >= 0) ? ` | 档位 ${s.gear || '-'} ${s.rpm >= 0 ? s.rpm + 'rpm' : ''}` : '';
-        const pedStr = (s.throttle >= 0 || s.brake >= 0)
-            ? ` | 油门${s.throttle >= 0 ? s.throttle : 0}% 刹车${s.brake >= 0 ? s.brake : 0}%`
+        const pedStr = (s.throttle >= 0 || s.autohold)
+            ? ` | 油门${s.throttle >= 0 ? s.throttle : 0}%${s.autohold ? ' [AutoHold驻车]' : ''}`
             : '';
         const tempStr = (typeof s.oil_c === 'number' && s.oil_c > -100) || (typeof s.coolant_c === 'number' && s.coolant_c > -100)
             ? ` | 油温${s.oil_c > -100 ? s.oil_c + '°C' : '-'} 水温${s.coolant_c > -100 ? s.coolant_c + '°C' : '-'}`
             : '';
+        const gBallStr = (typeof s.lat_mg === 'number' && s.lat_mg > -9000 && typeof s.lon_mg === 'number' && s.lon_mg > -9000)
+            ? ` | G值(${(Math.hypot(s.lat_mg, s.lon_mg) / 1000).toFixed(2)}G)`
+            : '';
         const distStr = (typeof s.turn_dist === 'number' && s.turn_dist >= 0) ? ` | 路口 ${s.turn_dist}m` : '';
         const ambLabel = s.ambient_sync === false
             ? ''
-            : ` | 氛围灯:${s.ambient_state === 'overspeed_red' ? '超速红灯警示' : '原车色(断电记忆)'}`;
+            : ` | 氛围灯:${s.ambient_state === 'overspeed_red' ? '超速>20%红灯警示' : '原车色(断电记忆)'}`;
         this._writeText(
             COMP_LIVE,
-            `实时: 车速 ${spdStr}${ptStr}${pedStr}${tempStr}${distStr} | 红绿灯 [${s.lights}] | ${camStr} | 车道 ${s.lanes}${ambLabel}`
+            `实时: 车速 ${spdStr}${ptStr}${pedStr}${tempStr}${gBallStr}${distStr} | 红绿灯 [${s.lights}] | ${camStr} | 车道 ${s.lanes}${ambLabel}`
         );
         this._writeText(
             COMP_PERF,

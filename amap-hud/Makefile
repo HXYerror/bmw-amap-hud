@@ -1,6 +1,6 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -O3 -Wall -Wextra -pthread
-LDFLAGS ?= -pthread
+LDFLAGS ?= -static -Wl,--whole-archive -lpthread -Wl,--no-whole-archive /usr/lib/x86_64-linux-gnu/libjpeg.a
 
 SRCS := \
 	src/amap_hud_daemon.cpp \

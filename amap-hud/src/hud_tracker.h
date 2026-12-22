@@ -1,6 +1,6 @@
 #pragma once
 // Multi-Intersection Spatial-Temporal State Machine, 1Hz countdown dead-reckoning,
-// live SOME/IP speed fusion, +5% camera overspeed hysteresis, and anti-flicker HUD tracker.
+// live SOME/IP speed fusion, +10% camera overspeed HUD flash, +20% ambient red alert, and anti-flicker HUD tracker.
 
 #include "amap_vision.h"
 #include <cstdint>
@@ -20,11 +20,15 @@ struct HudDisplayState {
     int engineRpm = -1;           // Live BMW SOME/IP engine speed in RPM (< 0 when unavailable)
     char gearText[8] = {};        // Live BMW SOME/IP transmission gear label ("P","R","N","D","D1".."D8","S1".."S8","M1".."M8")
     int throttlePct = -1;         // Live BMW SOME/IP accelerator pedal opening 0..100% (< 0 when unavailable)
-    int brakePct = -1;            // Live BMW SOME/IP brake effort 0..100% (< 0 when unavailable)
+    int brakePct = -1;            // Deprecated/unused brake effort column (replaced by crisp red `autoHoldActive` badge)
+    bool autoHoldActive = false;  // True ONLY when BMW `StandStillFunction.statusAutoH` is actively holding the vehicle (`AUTOH_AKTIVIERT_UND_HAELT_FAHRZEUG`)!
     int oilTempC = -999;          // Live BMW SOME/IP engine oil temperature in °C (<-100 when unavailable)
     int coolantTempC = -999;      // Live BMW SOME/IP engine coolant temperature in °C (<-100 when unavailable)
+    int latAccelMg = -9999;       // Live BMW SOME/IP lateral acceleration in milli-G (`+Right / -Left`, <= -9000 when unavailable)
+    int lonAccelMg = -9999;       // Live BMW SOME/IP longitudinal acceleration in milli-G (`+Accel / -Brake`, <= -9000 when unavailable)
     bool speedBallOverspeed = false; // True when Amap's fixed `(904, 96)` speedometer ball turns red -> steady red cap above HUD speed!
-    bool overspeedCamera = false; // True ONLY when approaching a camera within `<= 400m` (or red interval zone) AND overspeeding (+5% buffer)!
+    bool overspeedCamera = false;  // True ONLY when approaching a camera within `<= 400m` (or interval zone) AND overspeeding (> +10% buffer)!
+    bool overspeedAmbient = false; // True ONLY when overspeeding by > +20% (`speed > limit * 1.20`) -> triggers red cabin ambient light strip!
     float flashPulse = 0.0f;      // 0.0 .. 1.0 smooth breathing red pulse (~2.6 Hz) when `overspeedCamera` is true
     LaneBarResult laneBar;
     JunctionDetailResult junctionDetail; // Reserved slot for future enlarged intersection view
@@ -80,12 +84,22 @@ private:
     int primaryTrackId_ = -1;
     int lastPrimaryEndAnchorY_ = -1;
     int lastPrimaryEndAvgCy_ = -1;
+    int lastPrimaryEndPillX_ = -1;
+    int lastPrimaryEndTurnDistM_ = -1;
+    LightColor lastPrimaryEndColor_ = LightColor::None;
+    ArrowDir lastPrimaryEndDir_ = ArrowDir::Straight;
+    int lastPrimaryEndBaseSec_ = -1;
+    int64_t lastPrimaryEndBaseMs_ = 0;
     bool lastPrimaryWasCapsule_ = false;
     int64_t lastPrimaryExpiredMs_ = -99999;
 
     SpeedLimitAlert lastSpeed_{};
     int64_t lastSpeedSeenMs_ = 0;
     int speedConfirmCount_ = 0;
+    int pendingSpeedLimitKmh_ = 0;
+    int pendingSpeedLimitStreak_ = 0;
+    int pendingSpeedDistM_ = -1;
+    int pendingSpeedDistStreak_ = 0;
 
     IntervalSpeedStatus lastInterval_{};
     int64_t lastIntervalSeenMs_ = 0;
@@ -102,6 +116,7 @@ private:
     int64_t maneuverCrossedMs_ = -99999;
     int64_t lastUpdateMs_ = 0;
     bool overspeedLatched_ = false;
+    bool ambientOverspeedLatched_ = false;
 
     LaneBarResult lastLanes_{};
     int64_t lastLaneSeenMs_ = 0;

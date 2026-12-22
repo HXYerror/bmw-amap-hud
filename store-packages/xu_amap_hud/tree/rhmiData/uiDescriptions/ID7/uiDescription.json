@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.3.4 (纯内存管道 · 黑夜模式适配)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.0 (路卡与车道居中 · 正常不缩放/超长弹性缩放 · 路口红绿灯零断流)", "type": "Text" } }
           ]
         },
         "21": {
@@ -91,7 +91,7 @@
           },
           "rows": [
             {
-              "Text": { "value": "测速摄像头超速红光闪烁预警 (留 +5% 缓冲 · 顶部红条+限速牌脉冲)", "type": "Text" },
+              "Text": { "value": "测速摄像头超速红光闪烁预警 (超过 +10% 才触发 · ≤400m限速牌呼吸脉冲)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
             }
           ]
@@ -119,7 +119,7 @@
           },
           "rows": [
             {
-              "Text": { "value": "显示油门 / 刹车开合度动态柱状条 (左红刹车 · 右绿油门)", "type": "Text" },
+              "Text": { "value": "显示油门开合度动态柱 + AutoHold驻车红色指示 (左红AutoHold · 右绿油门柱)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
             }
           ]
@@ -133,7 +133,7 @@
           },
           "rows": [
             {
-              "Text": { "value": "右下角显示实时机油温度 + 冷却液水温 (冷车冰蓝提示 · 常驻显示)", "type": "Text" },
+              "Text": { "value": "右下角显示机油/水温与G值球 (油温水温均在80~100°C自动切G值球并记录U盘)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
             }
           ]
@@ -147,7 +147,7 @@
           },
           "rows": [
             {
-              "Text": { "value": "测速摄像头超速时车内氛围灯自动变红警示 (断电记忆原车色 · 减速自动恢复)", "type": "Text" },
+              "Text": { "value": "超速超过 +20% 时车内氛围灯带自动变红警示 (断电记忆原车色 · 减速自动恢复)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
             }
           ]
