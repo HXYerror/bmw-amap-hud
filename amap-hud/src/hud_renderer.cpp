@@ -488,13 +488,21 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     //   - 12.3" 6GT/G08/5er fullscreen (`x = 132..674` -> inner `142..664`),
     //   - CarPlay split-screen dashboard top-right turn card (`x = 1324..1902` or `1202..1902`, dark OR light theme)!
     const bool useAdaptiveBounds = (isSplitNav || isCompact123 || cardDarkInk || cardLeftX > 1000 || cardRightX < 740);
-    const int x0 = useAdaptiveBounds ? std::clamp(cardLeftX + 10, 0, w - 60) : 196;
-    const int x1 = useAdaptiveBounds ? std::clamp(cardRightX - 10, x0 + 50, w - 1) : 787;
-    const int y0 = std::max(10, navTopY + (isSplitNav ? 6 : 12));
-    const int scanMaxY = std::min(h - 4, navHdrBotY - (isSplitNav ? 4 : 6));
+    // Inset 16px inside CarPlay's rounded split-screen card corners (`r ~ 24px`) so curved wallpaper borders never count as dark ink!
+    const int x0 = useAdaptiveBounds ? std::clamp(cardLeftX + (isSplitNav ? 18 : 10), 0, w - 60) : 196;
+    const int x1 = useAdaptiveBounds ? std::clamp(cardRightX - (isSplitNav ? 18 : 10), x0 + 50, w - 1) : 787;
+    const int y0 = std::max(10, navTopY + 12);
+    // In CarPlay Split-Screen (`y = 20..346`), the grey bottom lane tray starts cleanly at `y = 265` (`lum` drops from `~221` to `~200`),
+    // so cap `scanMaxY` above `y = 258` when `laneBar` is present!
+    const int splitHdrCapY = (isSplitNav && rawPerception && rawPerception->cardHasLaneCompartment) ? 258 : (navHdrBotY - 6);
+    const int scanMaxY = std::min(h - 4, isSplitNav ? std::min(navHdrBotY - 4, splitHdrCapY) : (navHdrBotY - 6));
     const int minScanH = (isSplitNav || isCompact123) ? 72 : 110;
     if (scanMaxY <= y0 + minScanH) return out;
 
+    // On frosted pearl-white CarPlay split-screen cards, background luminance varies smoothly across columns (`lum = 185..235`)
+    // due to CarPlay's translucent wallpaper blur! Compute per-column local background luminance (`colBgLum`) from clean top/bottom margins
+    // so wallpaper shading NEVER false-triggers as `primaryInk` while dark glyphs (`lum <= 110`, local delta `>= 85`) stay razor-sharp!
+    std::vector<int> colBgLum;
     int bgLum = cardDarkInk ? 0 : 255;
     if (!useAdaptiveBounds) {
         for (int bx : {190, 340, 480, 640, 760}) {
@@ -521,19 +529,32 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             }
         }
         if (cardDarkInk && bgLum < 165) bgLum = 225;
+        if (cardDarkInk) {
+            colBgLum.resize((size_t)(x1 - x0 + 1), bgLum);
+            int topRefY = std::min(scanMaxY, navTopY + 18);
+            int botRefY = std::clamp(scanMaxY - 4, topRefY, h - 2);
+            for (int x = x0; x <= x1; ++x) {
+                const uint8_t* pt = &rgba[((size_t)topRefY * w + x) * 4];
+                const uint8_t* pb = &rgba[((size_t)botRefY * w + x) * 4];
+                int lt = (pt[0] * 77 + pt[1] * 150 + pt[2] * 29) >> 8;
+                int lb = (pb[0] * 77 + pb[1] * 150 + pb[2] * 29) >> 8;
+                int localBg = std::max(lt, lb);
+                colBgLum[(size_t)(x - x0)] = std::clamp(localBg, 175, 250);
+            }
+        }
     }
 
-    // Fixed-tile dual-branch Day / Night + Light/Dark card foreground threshold:
-    //   - Dark card (`cardDarkInk == false`): white/green glyphs brighter than dark navy/frosted background
-    //   - Light card (`cardDarkInk == true`, daytime pearl-white CarPlay card): dark glyphs darker than bright card (`bgLum - lum`),
-    //     inverted to crisp white HUD glyphs while keeping emerald highway exit shields green!
     const bool isNightCard = !cardDarkInk && ((rawPerception && rawPerception->theme == MapTheme::Night) || (bgLum <= 21));
-    const int mainDeltaMin = cardDarkInk ? 48 : (isNightCard ? 20 : 24);
-    const int secDeltaMin  = cardDarkInk ? 30 : (isNightCard ? 16 : 18);
-    auto isHeaderInk = [&](const uint8_t* p, int& outLumDelta, bool& outIsGreenBadge, bool& outIsSecondaryBranch) -> bool {
+    const int mainDeltaMin = cardDarkInk ? 52 : (isNightCard ? 20 : 24);
+    const int secDeltaMin  = cardDarkInk ? 32 : (isNightCard ? 16 : 18);
+    auto isHeaderInkAt = [&](int x, const uint8_t* p, int& outLumDelta, bool& outIsGreenBadge, bool& outIsSecondaryBranch) -> bool {
         int lum = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
-        outLumDelta = cardDarkInk ? (bgLum - lum) : (lum - bgLum);
+        int refBg = (!colBgLum.empty() && x >= x0 && x <= x1) ? colBgLum[(size_t)(x - x0)] : bgLum;
+        outLumDelta = cardDarkInk ? (refBg - lum) : (lum - refBg);
         outIsGreenBadge = (p[1] >= 88 && (int)p[1] - (int)p[0] >= 40 && (int)p[1] >= (int)p[2] - 18);
+        if (cardDarkInk && !outIsGreenBadge && lum >= 162) {
+            return false; // Frosted pearl-white background (`lum >= 162`) is NEVER dark text/arrow ink!
+        }
         int sat = std::max({p[0], p[1], p[2]}) - std::min({p[0], p[1], p[2]});
         outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= secDeltaMin &&
                                 outLumDelta < (cardDarkInk ? 72 : 42) && sat <= (cardDarkInk ? 24 : 20));
@@ -541,12 +562,12 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     };
 
     int fgMinY = scanMaxY, fgMaxY = y0, fgMinX = x1, fgMaxX = x0, primaryInkCount = 0;
-    const int primaryDeltaMin = cardDarkInk ? 62 : 45;
-    for (int y = y0 + (isSplitNav ? 0 : 4); y <= scanMaxY; ++y) {
+    const int primaryDeltaMin = cardDarkInk ? 68 : 45;
+    for (int y = y0 + 4; y <= scanMaxY; ++y) {
         for (int x = x0; x <= x1; ++x) {
             const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
             int d = 0; bool isGreen = false, isSec = false;
-            if (isHeaderInk(p, d, isGreen, isSec)) {
+            if (isHeaderInkAt(x, p, d, isGreen, isSec)) {
                 if (d >= primaryDeltaMin || isGreen) {
                     primaryInkCount++;
                     if (x < fgMinX) fgMinX = x;
@@ -562,18 +583,18 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     if (primaryInkCount < minPrimaryInk || fgMaxY - fgMinY < minInkSpanY || fgMaxX <= fgMinX) return out;
 
     // SYMMETRIC TIGHT HORIZONTAL BOUNDS + NON-JITTERING QUANTIZED FIXED VERTICAL HEIGHTS:
-    //   - Symmetric 4px left/right padding around primary glyph ink centers the maneuver block dead-center above the multi-lane pill!
-    //   - Vertical height is strictly quantized into 1-line vs 2-line constants (`166/222` on 10.25", `144/192` on 12.3", `152/198` on split-screen)
-    //     so glyph descenders NEVER cause frame-to-frame scale jitter!
     int minX = std::clamp(fgMinX - 4, x0, x1 - 40);
     int maxX = std::clamp(std::max(minX + 80, fgMaxX + 4), minX + 80, x1);
     int minY = 0;
     int maxY = 0;
     if (isSplitNav) {
-        minY = std::max(y0, navTopY + 8);
-        bool isTwoLineSplit = (fgMaxY - minY >= 166);
-        int fixedH = isTwoLineSplit ? 206 : 162;
-        maxY = std::min(h - 3, std::max(fgMaxY + 4, minY + fixedH - 1));
+        // Real CarPlay split-screen navigation glyphs sit at `y = 67..207` (1-line) or `y = 52..246` (2-line),
+        // while synthetic/compact cards may start around `y = 32..60`. Anchor `minY` cleanly so top whitespace is tight and constant!
+        minY = (fgMinY >= navTopY + 34) ? (navTopY + 40) : std::max(y0, navTopY + 8);
+        bool isTwoLineSplit = (fgMaxY - minY >= 164);
+        int fixedH = isTwoLineSplit ? 198 : 162;
+        maxY = std::min(scanMaxY, minY + fixedH - 1);
+        if (maxY < fgMaxY + 4) maxY = std::min(scanMaxY, fgMaxY + 4);
         if (maxY - minY < 60) return out;
     } else if (isCompact123) {
         minY = std::max(y0, navTopY + 12);
@@ -601,7 +622,7 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             const uint8_t* p = &rgba[((size_t)(minY + y) * w + (minX + x)) * 4];
             uint8_t* dst = &out.cardRgba[((size_t)y * cw + x) * 4];
             int d = 0; bool isGreen = false, isSec = false;
-            if (!isHeaderInk(p, d, isGreen, isSec)) {
+            if (!isHeaderInkAt(minX + x, p, d, isGreen, isSec)) {
                 dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
             } else if (isGreen) {
                 dst[0] = (uint8_t)std::min(255, (int)p[0] + 10);

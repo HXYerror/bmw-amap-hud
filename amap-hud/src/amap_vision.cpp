@@ -446,11 +446,25 @@ bool detectSplitScreenTurnCard(const uint8_t* rgba, int w, int h, DetectedSceneM
         int subH = (subY1 > subY0) ? (subY1 - subY0 + 1) : 0;
         int subCx = (subMinX + subMaxX) / 2;
         int cardCx = (tileX0 + tileX1) / 2;
-        if (subH >= 20 && subH <= 72 && subW >= 18 && subW <= 340 && std::abs(subCx - cardCx) <= 105) {
-            hdrBotY = bestGapY;
+        if (subH >= 20 && subH <= 72 && subW >= 18 && subW <= 480 && std::abs(subCx - cardCx) <= 105) {
+            // Find exact light-grey / darker lane-tray horizontal seam (`y ~ 265` on real CarPlay split-screen cards!)
+            int seamY = std::max(bestGapY + 2, subY0 - 8);
+            for (int y = std::max(210, bestGapY); y <= subY0; ++y) {
+                int stepVotes = 0;
+                for (int sx : {tileX0 + 60, cardCx, tileX1 - 80}) {
+                    int lAbove = lumOf(getPx(rgba, w, sx, y - 3));
+                    int lBelow = lumOf(getPx(rgba, w, sx, y + 3));
+                    if (std::abs(lAbove - lBelow) >= 12) stepVotes++;
+                }
+                if (stepVotes >= 2) {
+                    seamY = y;
+                    break;
+                }
+            }
+            hdrBotY = seamY - 2;
             hasSubLane = true;
-            laneTop = std::max(bestGapY + 2, subY0 - 8);
-            laneBot = std::min(344, subY1 + 8);
+            laneTop = seamY;
+            laneBot = std::min(344, std::max(subY1 + 8, seamY + 72));
         } else {
             hdrBotY = std::min(266, bestGapY + 4);
         }
@@ -2989,7 +3003,8 @@ void detectTrafficLights(const uint8_t* rgba, int w, int h, SceneMode mode, MapT
                 if (bubbleSeconds < 0 && !classifyBulbArrow(rgba, w, cx, cy, rad, dir, &dirConf, mode)) {
                     {
                         auto hasRealHorizontalCapsule = [&](int sideSign) -> bool {
-                            if (mode == SceneMode::AmapNavigating && sideSign < 0 && cx <= 1055 && cy <= 175) return false;
+                            if (!isSplitNav && mode == SceneMode::AmapNavigating && sideSign < 0 && cx <= 1055 && cy <= 175) return false;
+                            if (isSplitNav && sideSign < 0 && cx <= 425 && cy <= 190) return false;
                             int xStart = (sideSign < 0) ? (minX - 82) : (maxX + 8);
                             int xEnd   = (sideSign < 0) ? (minX - 8)  : (maxX + 82);
                             int darkHits = 0, tot = 0, topRim = 0, botRim = 0, roadStripeCols = 0;
@@ -3294,7 +3309,9 @@ void detectTrafficLights(const uint8_t* rgba, int w, int h, SceneMode mode, MapT
             int rightStart = b.carOccluded ? (b.rightEdge + 6) : (b.cx + b.rad + 6);
             int capProbeY0 = std::max(0, b.cy - b.rad + 6);
             int capRight = countCap(rightStart - 2, capProbeY0, rightStart + 102, b.cy + b.rad - 6);
-            int capLeft  = (b.carOccluded || (mode == SceneMode::AmapNavigating && b.cx <= 1055 && b.cy <= 175))
+            int capLeft  = (b.carOccluded ||
+                            (!isSplitNav && mode == SceneMode::AmapNavigating && b.cx <= 1055 && b.cy <= 175) ||
+                            (isSplitNav && b.cx <= 425 && b.cy <= 190))
                            ? 0
                            : countCap(b.cx - b.rad - 105, capProbeY0, b.cx - b.rad - 4, b.cy + b.rad - 6);
 
@@ -5450,21 +5467,30 @@ int readTurnCardDistanceMeters(const uint8_t* rgba, int w, int h, SceneMode mode
                                       : ((cardTopY > 0) ? cardTopY : (navTopButtonsOpen ? 144 : 20));
     int yShift = baseTop - 20;
     int yScan0 = isCanonical1025Dark ? (42 + yShift) : (baseTop + (isSplitNav ? 18 : 20));
-    int yScan1 = std::min(h - 2, isCanonical1025Dark ? (114 + yShift) : (baseTop + 94));
+    int yScan1 = std::min(h - 2, isCanonical1025Dark ? (114 + yShift) : (baseTop + (isSplitNav ? 124 : 94)));
     if (yScan1 <= yScan0 + 28) return -1;
 
     int bgSampleX = isCanonical1025Dark ? 640 : std::clamp(cardRightX - 50, 0, w - 1);
     int bgLum = lumOf(getPx(rgba, w, bgSampleX, std::min(h - 2, baseTop + 18)));
+    if (isSplitNav && darkInk) {
+        int maxBgL = bgLum;
+        for (int sx : {cardLeftX + 140, cardLeftX + 260, cardRightX - 120, cardRightX - 50}) {
+            maxBgL = std::max(maxBgL, lumOf(getPx(rgba, w, std::clamp(sx, 0, w - 1), std::min(h - 2, baseTop + 18))));
+        }
+        bgLum = maxBgL;
+    }
     auto isFg = [&](int x, int y) -> bool {
         Pixel p = getPx(rgba, w, x, y);
         if (darkInk) {
-            return (bgLum - lumOf(p) >= 90) && std::max({p.r, p.g, p.b}) <= 125;
+            return (bgLum - lumOf(p) >= 85) && std::max({p.r, p.g, p.b}) <= 125;
         }
         return (lumOf(p) - bgLum >= 105) && std::min({p.r, p.g, p.b}) >= 130;
     };
 
-    int xOffset = isSplitNav ? 98 : (isCompact123 ? 104 : 136);
+    int xOffset = isSplitNav ? 116 : (isCompact123 ? 104 : 136);
     int xStart = isCanonical1025Dark ? 296 : std::clamp(cardLeftX + xOffset, 0, w - 2);
+    // In CarPlay Split-Screen (`10.25"` `cardLeftX=1202`), the maneuver arrow head tip (`x ~ 1300..1320`) can extend slightly past `xStart`;
+    // advance `xStart` past any leading blob near `cardLeftX + 116..136` that touches the arrow zone (`y < baseTop + 66` when digits sit at `y >= 84`)!
     int xEnd   = isCanonical1025Dark ? 680 : ((cardRightX > xStart + 60) ? std::clamp(cardRightX - 40, xStart + 40, w - 1) : 680);
     int spanW = xEnd - xStart + 1;
     std::vector<int> colCnt(spanW, 0);
@@ -5611,20 +5637,21 @@ int readTurnCardDistanceMeters(const uint8_t* rgba, int w, int h, SceneMode mode
         const auto& b = blobs[i];
         int bw = b.x1 - b.x0 + 1;
         int bh = b.y1 - b.y0 + 1;
-        // Skip stray left-arrow tip near `xStart`
-        if (i == 0 && b.x0 < xStart + 12 && bh >= ((isCompact123 || isSplitNav) ? 40 : 46)) continue;
+        // Skip stray left-arrow tip near `xStart` (`bh >= 40` OR truncated arrow head tip `b.x0 <= xStart + 4 && bw <= 14`)
+        if (i == 0 && ((b.x0 < xStart + 12 && bh >= ((isCompact123 || isSplitNav) ? 40 : 46)) ||
+                       (isSplitNav && b.x0 <= xStart + 4 && bw <= 14))) continue;
 
         // Decimal point `.` (`w = 5..17, h = 5..17`, near bottom baseline)
-        int dotMinY = isCanonical1025Dark ? (86 + yShift) : (baseTop + ((isCompact123 || isSplitNav) ? 54 : 66));
+        int dotMinY = isCanonical1025Dark ? (86 + yShift) : (isSplitNav ? (b.y1 >= baseTop + 92 ? b.y1 - 18 : baseTop + 54) : (baseTop + (isCompact123 ? 54 : 66)));
         if (!seenDot && digitsRead >= 1 && bw >= 5 && bw <= 17 && bh >= 5 && bh <= 17 && b.y0 >= dotMinY) {
             seenDot = true;
             continue;
         }
 
-        // Unit character `米` or `公` (`bh >= 44 && bw >= 42` on 10.25", `>= 36` on 12.3" / split-screen)
-        int unitMinW = (isCompact123 || isSplitNav) ? 35 : 42;
-        int unitMinH = (isCompact123 || isSplitNav) ? 36 : 44;
-        if (digitsRead >= 1 && ((bh >= unitMinH && bw >= unitMinW) || bw >= unitMinW + 2 || bh >= unitMinH + 1)) {
+        // Unit character `米` or `公` (`bh >= 44 && bw >= 42` on 10.25", `48x48` vs `33x40` digits on split-screen, `>= 36` on 12.3")
+        int unitMinW = isSplitNav ? 42 : (isCompact123 ? 35 : 42);
+        int unitMinH = isSplitNav ? 44 : (isCompact123 ? 36 : 44);
+        if (digitsRead >= 1 && ((bh >= unitMinH && bw >= unitMinW) || bw >= unitMinW + 3 || bh >= unitMinH + 2)) {
             unitStartIdx = i;
             break;
         }

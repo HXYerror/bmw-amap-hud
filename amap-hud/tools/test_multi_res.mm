@@ -256,6 +256,30 @@ int main(int argc, char** argv) {
             }
         }
 
+        // (A2) Real-car Split-Screen Active Navigation frames across 3 real sessions (`690米 + 3 lanes`, `238米 + 7 lanes`, `503米 + 5 lanes` + pink/blue/white album covers)!
+        struct RealSplitNavCase { const char* rel; int expDist; int expLanes; int minLights; };
+        const RealSplitNavCase realSplitNav[] = {
+            {"session_20261213_082838/frame_000249_20261213_083250_340.jpg", 690, 3, 1},
+            {"session_20261216_011456/frame_000455_20261216_012234_690.jpg", 238, 7, 0},
+            {"session_20261221_000500/frame_009928_20261221_025106_675.jpg", 503, 5, 1},
+        };
+        for (const auto& rc : realSplitNav) {
+            std::string p = std::string(datasetRoot) + "/" + rc.rel;
+            ImageBuf rsImg;
+            if (!rsImg.load(p.c_str())) continue;
+            FramePerception rfp = det.analyzeRGBA(rsImg.rgba.data(), rsImg.w, rsImg.h, false);
+            TurnGuidanceData rtd = HudCanvasRenderer::extractTurnCardFromAmap(rsImg.rgba.data(), rsImg.w, rsImg.h, rfp.mode, &rfp);
+            printf("  [Real Split Nav %s] mode=%d split=%d darkInk=%d dist=%dm lanes=%zu lights=%zu card=%dx%d\n",
+                   rc.rel, (int)rfp.mode, rfp.isSplitScreenNav ? 1 : 0, rfp.navCardDarkInk ? 1 : 0,
+                   rfp.turnDistanceMeters, rfp.laneBar.lanes.size(), rfp.lights.size(), rtd.cardW, rtd.cardH);
+            if (rfp.mode != SceneMode::AmapNavigating || !rfp.isSplitScreenNav ||
+                rfp.turnDistanceMeters != rc.expDist || (int)rfp.laneBar.lanes.size() != rc.expLanes ||
+                (int)rfp.lights.size() < rc.minLights || !rtd.active || rtd.cardH != 162 || rtd.cardW > 360) {
+                fprintf(stderr, "FAIL: Real split-screen active nav frame failed (%s)!\n", rc.rel);
+                return 1;
+            }
+        }
+
         // Load a real 10.25" navigation frame as glyph donor to synthesize realistic 12.3" & Split-Screen active turn cards!
         std::string donorPath = std::string(datasetRoot) + "/session_20261217_104112/frame_001200_20261217_110120_380.jpg";
         ImageBuf donor;
