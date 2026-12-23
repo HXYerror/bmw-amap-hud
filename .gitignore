@@ -30,7 +30,8 @@ offline-packages/
 amap-hud/inspect_*/
 
 # Local ad-hoc debug probes & compiled Mach-O scratch binaries
-amap-hud/tools/
+amap-hud/tools/*
+!amap-hud/tools/test_multi_res.mm
 
 # Local frame-level benchmark / QA JSON outputs & image sheets (contain session frames/notes)
 amap-hud/bench/perception_*.json

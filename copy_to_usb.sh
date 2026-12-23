@@ -35,3 +35,9 @@ sync
 echo "=== 已成功写入 U 盘 ${DST} ==="
 ls -lh "$DST"
 shasum -a 256 "$DST"/*
+
+if [[ "${MGU_KEEP_MOUNTED:-0}" != "1" ]]; then
+  echo "=== 正在安全卸载 U 盘 (${USB_ROOT}) 以强制 ExFAT 刷盘落盘 ==="
+  diskutil unmount "$USB_ROOT"
+  echo "=== U 盘已安全卸载，现在可以直接拔下上车 ==="
+fi

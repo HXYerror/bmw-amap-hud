@@ -25,7 +25,7 @@ CAPTURE_VERSION = "0.1.4"
 CAPTURE_TOOL_ID = "xu-screen-capture"
 CAPTURE_APP_ID  = "xu_screen_capture"
 
-HUD_VERSION = "0.8.0"
+HUD_VERSION = "0.8.1"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 

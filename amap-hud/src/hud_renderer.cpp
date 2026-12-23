@@ -431,146 +431,124 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     const FramePerception* rawPerception
 ) {
     TurnGuidanceData out;
-    if (!rgba || w != 1920 || h != 720 || mode != SceneMode::AmapNavigating) return out;
+    if (!rgba || w < 480 || h < 240 || mode != SceneMode::AmapNavigating) return out;
 
-    auto isCardNavyPx = [](const uint8_t* p) {
-        return p[0] <= 52 &&
-               p[1] <= 72 &&
-               p[2] >= 8 && p[2] <= 90 &&
-               (int)p[2] >= (int)p[0] + 4;
-    };
+    // Native 1920x720 left-dock fast path: zero allocation, zero pixel change!
+    std::vector<uint8_t> scaledBuf;
+    std::vector<uint8_t> dockRemapBuf;
+    if (w != AmapFixedLayout::kCanvasW || h != AmapFixedLayout::kCanvasH) {
+        AmapVisionDetector::normalizeRgbaTo1920x720(rgba, w, h, scaledBuf);
+        rgba = scaledBuf.data();
+        w = AmapFixedLayout::kCanvasW;
+        h = AmapFixedLayout::kCanvasH;
+    }
+    if ((rawPerception && rawPerception->rightHandDock) ||
+        (!rawPerception && AmapVisionDetector::detectRightHandCarPlayDock(rgba))) {
+        AmapVisionDetector::remapRightDockToCanonical(rgba, dockRemapBuf);
+        rgba = dockRemapBuf.data();
+    }
 
     int navTopY = 0;
     int navHdrBotY = 0;
+    int cardLeftX = 196;
+    int cardRightX = 787;
+    bool cardDarkInk = false;
+    bool isSplitNav = false;
+    bool isCompact123 = false;
+
+    FramePerception fallbackPerception;
+    if (!rawPerception) {
+        AmapVisionDetector det;
+        fallbackPerception = det.analyzeRGBA(rgba, w, h, true);
+        if (fallbackPerception.mode == SceneMode::AmapNavigating) {
+            rawPerception = &fallbackPerception;
+        }
+    }
 
     if (rawPerception && rawPerception->mode == SceneMode::AmapNavigating) {
         if (rawPerception->turnCardTransitioning) return out;
         navTopY = rawPerception->navCardTopY;
         navHdrBotY = rawPerception->navHeaderBottomY;
+        if (rawPerception->navCardLeftX > 0 && rawPerception->navCardRightX > rawPerception->navCardLeftX + 120) {
+            cardLeftX = rawPerception->navCardLeftX;
+            cardRightX = rawPerception->navCardRightX;
+        }
+        cardDarkInk = rawPerception->navCardDarkInk;
+        isSplitNav = rawPerception->isSplitScreenNav;
+        isCompact123 = rawPerception->isCompact123Layout;
     } else {
-        // Standalone fallback when `rawPerception` is not supplied:
-        int topHits = 0, shiftHits = 0;
-        for (int cx : {340, 520, 640, 740}) {
-            const uint8_t* p44  = &rgba[((size_t)44 * w + cx) * 4];
-            const uint8_t* p180 = &rgba[((size_t)180 * w + cx) * 4];
-            const uint8_t* p168 = &rgba[((size_t)168 * w + cx) * 4];
-            const uint8_t* p304 = &rgba[((size_t)304 * w + cx) * 4];
-            if (isCardNavyPx(p44) && p44[0] <= 42 && isCardNavyPx(p180) && p180[0] <= 42) topHits++;
-            if (isCardNavyPx(p168) && p168[0] <= 42 && isCardNavyPx(p304) && p304[0] <= 42 &&
-                (!isCardNavyPx(p44) || p44[0] >= 43)) shiftHits++;
-        }
-        int yShift = (shiftHits >= 2 && topHits < 3) ? 124 : 0;
-        navTopY = 20 + yShift;
+        return out;
+    }
 
-        // Clean top-padding slide check (`y = navTopY + 12` & `+ 16`, where text/arrows never reach!)
-        int yPad1 = navTopY + 12, yPad2 = navTopY + 16;
-        int refR = -1, refG = 0, refB = 0;
-        for (int cx : {640, 460, 740}) {
-            const uint8_t* pr = &rgba[((size_t)yPad1 * w + cx) * 4];
-            if (isCardNavyPx(pr) && pr[0] <= 40) { refR = pr[0]; refG = pr[1]; refB = pr[2]; break; }
+    const int minHdrH = (isSplitNav || isCompact123) ? 95 : 135;
+    if (navTopY <= 0 || navHdrBotY <= navTopY + minHdrH) return out;
+
+    // Adaptive Compartment Coordinates supporting:
+    //   - 10.25" G20/G22 fullscreen (`x = 160..804` -> canonical inner `196..787`),
+    //   - 12.3" 6GT/G08/5er fullscreen (`x = 132..674` -> inner `142..664`),
+    //   - CarPlay split-screen dashboard top-right turn card (`x = 1324..1902` or `1202..1902`, dark OR light theme)!
+    const bool useAdaptiveBounds = (isSplitNav || isCompact123 || cardDarkInk || cardLeftX > 1000 || cardRightX < 740);
+    const int x0 = useAdaptiveBounds ? std::clamp(cardLeftX + 10, 0, w - 60) : 196;
+    const int x1 = useAdaptiveBounds ? std::clamp(cardRightX - 10, x0 + 50, w - 1) : 787;
+    const int y0 = std::max(10, navTopY + (isSplitNav ? 6 : 12));
+    const int scanMaxY = std::min(h - 4, navHdrBotY - (isSplitNav ? 4 : 6));
+    const int minScanH = (isSplitNav || isCompact123) ? 72 : 110;
+    if (scanMaxY <= y0 + minScanH) return out;
+
+    int bgLum = cardDarkInk ? 0 : 255;
+    if (!useAdaptiveBounds) {
+        for (int bx : {190, 340, 480, 640, 760}) {
+            const uint8_t* bp = &rgba[((size_t)y0 * w + bx) * 4];
+            int bl = (bp[0] * 77 + bp[1] * 150 + bp[2] * 29) >> 8;
+            if (bl < bgLum) bgLum = bl;
         }
-        if (refR < 0) return out;
-        auto isPad = [&](const uint8_t* q) {
-            if (isCardNavyPx(q) && std::abs((int)q[0] - refR) <= 13 &&
-                std::abs((int)q[1] - refG) <= 13 && std::abs((int)q[2] - refB) <= 15) return true;
-            int ql = (q[0] * 77 + q[1] * 150 + q[2] * 29) >> 8;
-            int sat = std::max({q[0], q[1], q[2]}) - std::min({q[0], q[1], q[2]});
-            return ql >= 180 && sat <= 18;
+    } else {
+        int sampleXs[5] = {
+            x0 + (x1 - x0) / 10,
+            x0 + (x1 - x0) * 3 / 10,
+            x0 + (x1 - x0) * 5 / 10,
+            x0 + (x1 - x0) * 7 / 10,
+            x0 + (x1 - x0) * 9 / 10
         };
-        int bestS = -1, bestE = -1, curS = -1, curLast = -1, gap = 0;
-        for (int x = 165; x <= 808; ++x) {
-            bool ok = (x <= 796) &&
-                      isPad(&rgba[((size_t)yPad1 * w + x) * 4]) &&
-                      isPad(&rgba[((size_t)yPad2 * w + x) * 4]);
-            if (ok) { if (curS < 0) curS = x; curLast = x; gap = 0; }
-            else if (curS >= 0) {
-                if (++gap >= 8 || x > 796) {
-                    if (curLast - curS > bestE - bestS) { bestS = curS; bestE = curLast; }
-                    curS = -1; gap = 0;
-                }
+        int bgRowY = isSplitNav ? std::min(scanMaxY, y0 + 8) : y0;
+        for (int bx : sampleXs) {
+            const uint8_t* bp = &rgba[((size_t)bgRowY * w + std::clamp(bx, 0, w - 1)) * 4];
+            int bl = (bp[0] * 77 + bp[1] * 150 + bp[2] * 29) >> 8;
+            if (cardDarkInk) {
+                if (bl > bgLum) bgLum = bl;
+            } else {
+                if (bl < bgLum) bgLum = bl;
             }
         }
-        if (bestS < 0 || bestS > 178 || bestE < 786 || (bestE - bestS) < 610) return out;
-
-        int refLum = (refR * 77 + refG * 150 + refB * 29) >> 8;
-        int lastBothY = navTopY + 156, divY = 0;
-        for (int y = navTopY + 156; y <= std::min(h - 4, navTopY + 340); y += 2) {
-            const uint8_t* pL = &rgba[((size_t)y * w + 182) * 4];
-            const uint8_t* pR = &rgba[((size_t)y * w + 780) * 4];
-            int lL = (pL[0] * 77 + pL[1] * 150 + pL[2] * 29) >> 8;
-            int lR = (pR[0] * 77 + pR[1] * 150 + pR[2] * 29) >> 8;
-            if (y >= navTopY + 196 && y <= navTopY + 264) {
-                const uint8_t* bL = &rgba[((size_t)std::min(h - 2, y + 12) * w + 182) * 4];
-                const uint8_t* bR = &rgba[((size_t)std::min(h - 2, y + 12) * w + 780) * 4];
-                int lbL = (bL[0] * 77 + bL[1] * 150 + bL[2] * 29) >> 8;
-                int lbR = (bR[0] * 77 + bR[1] * 150 + bR[2] * 29) >> 8;
-                bool trayBelow = isCardNavyPx(bL) && isCardNavyPx(bR) && lbL <= refLum + 1 && lbR <= refLum + 1 &&
-                                 (lbL < refLum || std::abs(lL - lbL) >= 2);
-                bool isDiv = (std::abs(lL - lR) <= 6) && ((lL <= std::max(3, refLum - 2)) || (lL >= refLum + 4 && lL <= 95));
-                if (isDiv && trayBelow) { if (divY == 0) divY = y; lastBothY = y; continue; }
-            }
-            if (isCardNavyPx(pL) && isCardNavyPx(pR) && pL[0] <= 44 && pR[0] <= 44 && lL <= refLum + 4 && lR <= refLum + 4) {
-                lastBothY = y;
-            } else if (y >= navTopY + 160) {
-                break;
-            }
-        }
-        if (lastBothY >= navTopY + 266) {
-            int laneTop = (divY >= navTopY + 196 && lastBothY - divY >= 64 && lastBothY - divY <= 92) ? (divY + 2) : (lastBothY - 78);
-            navHdrBotY = laneTop - 4;
-        } else {
-            navHdrBotY = lastBothY;
-        }
+        if (cardDarkInk && bgLum < 165) bgLum = 225;
     }
 
-    if (navTopY <= 0 || navHdrBotY <= navTopY + 135) return out;
-
-    // Fixed Compartment Coordinates inside Amap's `x = 160..804` Turn Card:
-    //   - Left margin is anchored to `x0 = 196` (2px left of the turn arrow, zero wasted dead space).
-    //   - Logical width is locked to `548px` (`196..743`) for 98%+ of all road cards (`scale = 230 / 548 = 0.420f` at `rightX = 388` -> `388..618`!),
-    //     so short strings (`"0米 / 进入 辅路"`) and normal strings (`"15.1公里 / 进入 S26沪常高速"`) NEVER oscillate in font size!
-    //   - Only if an ultra-wide 2-line road name genuinely reaches `fgMaxX > 738` (`x = 739..787`), `maxX` extends cleanly up to `fgMaxX + 5` so zero characters are clipped!
-    const int x0 = 196;
-    const int x1 = 787;
-    const int y0 = std::max(16, navTopY + 12);
-    const int scanMaxY = std::min(h - 4, navHdrBotY - 6);
-    if (scanMaxY <= y0 + 110) return out;
-
-    // Sample background luminance from clean top margin row `y0`
-    int bgLum = 255;
-    for (int bx : {190, 340, 480, 640, 760}) {
-        const uint8_t* bp = &rgba[((size_t)y0 * w + bx) * 4];
-        int bl = (bp[0] * 77 + bp[1] * 150 + bp[2] * 29) >> 8;
-        if (bl < bgLum) bgLum = bl;
-    }
-
-    // Fixed-tile dual-branch Day / Night foreground threshold:
-    //   - Daytime card (`bgLum = 25..38`): crisp high-contrast threshold (`d >= 24`, secondary fork `18..42`)
-    //   - Nighttime card (`bgLum = 0..20`, including full-range `0..6`): preserves thin anti-aliased strokes (`d >= 20`, secondary fork `16..40`)
-    const bool isNightCard = (rawPerception && rawPerception->theme == MapTheme::Night) || (bgLum <= 21);
-    const int mainDeltaMin = isNightCard ? 20 : 24;
-    const int secDeltaMin  = isNightCard ? 16 : 18;
+    // Fixed-tile dual-branch Day / Night + Light/Dark card foreground threshold:
+    //   - Dark card (`cardDarkInk == false`): white/green glyphs brighter than dark navy/frosted background
+    //   - Light card (`cardDarkInk == true`, daytime pearl-white CarPlay card): dark glyphs darker than bright card (`bgLum - lum`),
+    //     inverted to crisp white HUD glyphs while keeping emerald highway exit shields green!
+    const bool isNightCard = !cardDarkInk && ((rawPerception && rawPerception->theme == MapTheme::Night) || (bgLum <= 21));
+    const int mainDeltaMin = cardDarkInk ? 48 : (isNightCard ? 20 : 24);
+    const int secDeltaMin  = cardDarkInk ? 30 : (isNightCard ? 16 : 18);
     auto isHeaderInk = [&](const uint8_t* p, int& outLumDelta, bool& outIsGreenBadge, bool& outIsSecondaryBranch) -> bool {
         int lum = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
-        outLumDelta = lum - bgLum;
-        // Highway green exit/shield pill (`[出口 40B]`, `[出口 O]`, `G15`/`S20`): `G >= 88 && G >= R + 40`
+        outLumDelta = cardDarkInk ? (bgLum - lum) : (lum - bgLum);
         outIsGreenBadge = (p[1] >= 88 && (int)p[1] - (int)p[0] >= 40 && (int)p[1] >= (int)p[2] - 18);
-        // Secondary grey split-fork arrow branch (`去往 辅路` fork, `RGB ~ 24..42, 28..46, 34..52`, `d ~ 16..42`)
         int sat = std::max({p[0], p[1], p[2]}) - std::min({p[0], p[1], p[2]});
-        outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= secDeltaMin && outLumDelta < 42 && sat <= 20);
+        outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= secDeltaMin &&
+                                outLumDelta < (cardDarkInk ? 72 : 42) && sat <= (cardDarkInk ? 24 : 20));
         return outIsGreenBadge || outLumDelta >= mainDeltaMin || outIsSecondaryBranch;
     };
 
     int fgMinY = scanMaxY, fgMaxY = y0, fgMinX = x1, fgMaxX = x0, primaryInkCount = 0;
-    for (int y = y0 + 4; y <= scanMaxY; ++y) {
+    const int primaryDeltaMin = cardDarkInk ? 62 : 45;
+    for (int y = y0 + (isSplitNav ? 0 : 4); y <= scanMaxY; ++y) {
         for (int x = x0; x <= x1; ++x) {
             const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
             int d = 0; bool isGreen = false, isSec = false;
             if (isHeaderInk(p, d, isGreen, isSec)) {
-                if (d >= 45 || isGreen) {
+                if (d >= primaryDeltaMin || isGreen) {
                     primaryInkCount++;
-                    // Measure true text/arrow left & right edges strictly on primary ink (`d >= 45 || isGreen`)
-                    // so horizontal centering in `ZONE B` is visually exact to the pixel!
                     if (x < fgMinX) fgMinX = x;
                     if (x > fgMaxX) fgMaxX = x;
                 }
@@ -579,22 +557,37 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             }
         }
     }
-    // Require genuine maneuver arrow + text (`primaryInkCount >= 220`) AND ensure Row-2 road name / badge is present
-    // (`fgMaxY - fgMinY >= 96`), preventing arrow-only partial renders!
-    if (primaryInkCount < 220 || fgMaxY - fgMinY < 96 || fgMaxX <= fgMinX) return out;
+    const int minInkSpanY = (isSplitNav || isCompact123) ? 62 : 96;
+    const int minPrimaryInk = (isSplitNav || isCompact123) ? 160 : 220;
+    if (primaryInkCount < minPrimaryInk || fgMaxY - fgMinY < minInkSpanY || fgMaxX <= fgMinX) return out;
 
-    // SYMMETRIC TIGHT TRUE-CONTENT BOUNDS (`fgMinX - 4 .. fgMaxX + 4`):
-    //   - Symmetric 4px left/right padding around actual glyph ink so horizontal centering in `[rightX .. rightX + rightW]`
-    //     places the maneuver block dead-center above the multi-lane pill!
-    //   - Short & normal road names (`<= 448px`) stay at `0.50f` natural unshrunk size; extra-long road names (`> 448px`)
-    //     flexibly scale down (`224.0f / cardW`) to fit cleanly inside `388..612`!
+    // SYMMETRIC TIGHT HORIZONTAL BOUNDS + NON-JITTERING QUANTIZED FIXED VERTICAL HEIGHTS:
+    //   - Symmetric 4px left/right padding around primary glyph ink centers the maneuver block dead-center above the multi-lane pill!
+    //   - Vertical height is strictly quantized into 1-line vs 2-line constants (`166/222` on 10.25", `144/192` on 12.3", `152/198` on split-screen)
+    //     so glyph descenders NEVER cause frame-to-frame scale jitter!
     int minX = std::clamp(fgMinX - 4, x0, x1 - 40);
     int maxX = std::clamp(std::max(minX + 80, fgMaxX + 4), minX + 80, x1);
-    int minY = std::max(y0, navTopY + 16);
-    bool isTwoLineCard = (navHdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
-    int fixedH = isTwoLineCard ? 222 : 166;
-    if (minY + fixedH - 1 >= h - 2) return out;
-    int maxY = minY + fixedH - 1;
+    int minY = 0;
+    int maxY = 0;
+    if (isSplitNav) {
+        minY = std::max(y0, navTopY + 8);
+        bool isTwoLineSplit = (fgMaxY - minY >= 166);
+        int fixedH = isTwoLineSplit ? 206 : 162;
+        maxY = std::min(h - 3, std::max(fgMaxY + 4, minY + fixedH - 1));
+        if (maxY - minY < 60) return out;
+    } else if (isCompact123) {
+        minY = std::max(y0, navTopY + 12);
+        bool isTwoLine123 = (navHdrBotY - navTopY >= 198) && (fgMaxY - minY >= 142);
+        int fixedH = isTwoLine123 ? 192 : 144;
+        if (minY + fixedH - 1 >= h - 2) return out;
+        maxY = minY + fixedH - 1;
+    } else {
+        minY = std::max(y0, navTopY + 16);
+        bool isTwoLineCard = (navHdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
+        int fixedH = isTwoLineCard ? 222 : 166;
+        if (minY + fixedH - 1 >= h - 2) return out;
+        maxY = minY + fixedH - 1;
+    }
 
     int cw = maxX - minX + 1;
     int ch = maxY - minY + 1;
@@ -611,20 +604,20 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             if (!isHeaderInk(p, d, isGreen, isSec)) {
                 dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
             } else if (isGreen) {
-                // Crisp highway emerald `[出口 40B]` / `[G15]` shield with full legibility on HUD
                 dst[0] = (uint8_t)std::min(255, (int)p[0] + 10);
                 dst[1] = (uint8_t)std::clamp((int)p[1] + 32, 145, 245);
                 dst[2] = (uint8_t)std::clamp((int)p[2] + 20, 95, 200);
                 dst[3] = 248;
             } else if (isSec) {
-                // Subtle slate-silver secondary branch on split-fork highway arrows (`去往 辅路`)
                 uint8_t v = (uint8_t)std::clamp(95 + d * 2, 110, 165);
                 dst[0] = v; dst[1] = (uint8_t)std::min(255, v + 6); dst[2] = (uint8_t)std::min(255, v + 14);
                 dst[3] = (uint8_t)std::clamp((d - 14) * 9, 90, 210);
             } else {
-                int alpha = std::clamp((d - 16) * 255 / 135, 55, 255);
+                int alpha = cardDarkInk
+                    ? std::clamp((d - 28) * 255 / 120, 60, 255)
+                    : std::clamp((d - 16) * 255 / 135, 55, 255);
                 bool saturated = (std::max({p[0], p[1], p[2]}) - std::min({p[0], p[1], p[2]})) > 48;
-                if (saturated) {
+                if (saturated && !cardDarkInk) {
                     dst[0] = p[0]; dst[1] = p[1]; dst[2] = p[2]; dst[3] = (uint8_t)alpha;
                 } else {
                     uint8_t v = (uint8_t)std::clamp(170 + d / 2, 185, 255);
