@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -1410,7 +1410,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.0 (路卡与车道居中 · 正常不缩放/超长弹性缩放 · 路口红绿灯零断流)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.1 (多分辨率中控自适应 · 路卡居中 · 红绿灯零断流)');
         this._setSelected(COMP_ENABLE,    online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,      online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,     online ? !!s.show_light : true);
@@ -1458,9 +1458,10 @@ class AmapHudControlApp extends OnlineApp {
             COMP_LIVE,
             `实时: 车速 ${spdStr}${ptStr}${pedStr}${tempStr}${gBallStr}${distStr} | 红绿灯 [${s.lights}] | ${camStr} | 车道 ${s.lanes}${ambLabel}`
         );
+        const cidStr = s.cid_res ? ` | 屏幕 ${s.cid_res}` : '';
         this._writeText(
             COMP_PERF,
-            `性能: 视觉识别 ${s.vision_ms} ms | CPU ${s.cpu_pct}% | 私有内存 ${s.anon_mb} MB | 模式 ${s.capture_mode}`
+            `性能: 视觉识别 ${s.vision_ms} ms | CPU ${s.cpu_pct}% | 私有内存 ${s.anon_mb} MB | 模式 ${s.capture_mode}${cidStr}`
         );
     }
 

@@ -260,6 +260,8 @@ public:
     pid_t childPid() const { return -1; }
     const char* modeName() const { return "shm-oneshot"; }
     int detectedBpp() const { return bpp_; }
+    int detectedRawW() const { return rawW_; }
+    int detectedRawH() const { return rawH_; }
     bool detectedSwap() const { return swapRB_; }
     bool isSwapLocked() const { return swapLocked_; }
     void setSwapRB(bool v, bool lockIt = true) { swapRB_ = v; if (lockIt) swapLocked_ = true; }
@@ -383,15 +385,15 @@ private:
         }
 
         struct stat sb{};
-        if (::stat(shmFile, &sb) != 0) return false;
-        int detectedBpp = 0;
-        if (sb.st_size == (off_t)kW * kH * 3) detectedBpp = 3;
-        else if (sb.st_size == (off_t)kW * kH * 4) detectedBpp = 4;
-        else {
+        if (::stat(shmFile, &sb) != 0 || sb.st_size <= 0) return false;
+        int srcW = 0, srcH = 0, detectedBpp = 0;
+        if (!AmapVisionDetector::inferRawFrameDimensions((uint64_t)sb.st_size, srcW, srcH, detectedBpp)) {
             ::unlink(shmFile);
             return false;
         }
 
+        rawW_ = srcW;
+        rawH_ = srcH;
         bpp_ = detectedBpp;
         rawBuf_.resize((size_t)sb.st_size);
         FILE* f = std::fopen(shmFile, "rb");
@@ -414,7 +416,7 @@ private:
             if (mf) {
                 std::fprintf(mf, "{\"seq\":%llu,\"mono_ms\":%lld,\"w\":%d,\"h\":%d,\"bpp\":%d,\"swap_rb\":%s}\n",
                              (unsigned long long)(framesRead_ + 1), (long long)nowMs,
-                             kW, kH, detectedBpp, swapRB_ ? "true" : "false");
+                             srcW, srcH, detectedBpp, swapRB_ ? "true" : "false");
                 std::fclose(mf);
                 ::chmod(latestMetaTmp, 0644);
                 ::rename(latestMetaTmp, latestMeta);
@@ -428,29 +430,33 @@ private:
             // stores `[B, G, R, 0xFF]` in memory (`swapRB_ = true`), which `amap_hud_debug.log` confirmed!
             swapRB_ = true;
         }
-        convertRawToRgba(rawBuf_.data(), detectedBpp, swapRB_, outRgba);
+        // Native 1920x720 zero-copy fast path: identical byte-for-byte to v0.8.0!
+        if (srcW == kW && srcH == kH) {
+            convertRawToRgba(rawBuf_.data(), kW, kH, detectedBpp, swapRB_, outRgba);
+        } else {
+            convertRawToRgba(rawBuf_.data(), srcW, srcH, detectedBpp, swapRB_, srcRgbaBuf_);
+            AmapVisionDetector::normalizeRgbaTo1920x720(srcRgbaBuf_.data(), srcW, srcH, outRgba);
+        }
         framesRead_++;
         return true;
     }
 
-    static void convertRawToRgba(const uint8_t* src, int bpp, bool swapRB, std::vector<uint8_t>& outRgba) {
-        outRgba.resize((size_t)kW * kH * 4);
+    static void convertRawToRgba(const uint8_t* src, int w, int h, int bpp, bool swapRB, std::vector<uint8_t>& outRgba) {
+        const size_t npx = (size_t)w * (size_t)h;
+        outRgba.resize(npx * 4);
         if (bpp == 3) {
             const uint8_t* s = src;
             uint8_t* d = outRgba.data();
-            size_t npx = (size_t)kW * kH;
             for (size_t i = 0; i < npx; ++i, s += 3, d += 4) {
                 d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
             }
         } else if (!swapRB) {
-            std::memcpy(outRgba.data(), src, (size_t)kW * kH * 4);
+            std::memcpy(outRgba.data(), src, npx * 4);
             uint8_t* d = outRgba.data();
-            size_t npx = (size_t)kW * kH;
             for (size_t i = 0; i < npx; ++i) d[i * 4 + 3] = 255;
         } else {
             const uint32_t* s32 = reinterpret_cast<const uint32_t*>(src);
             uint32_t* d32 = reinterpret_cast<uint32_t*>(outRgba.data());
-            size_t npx = (size_t)kW * kH;
             for (size_t i = 0; i < npx; ++i) {
                 uint32_t v = s32[i];
                 // Little-endian `[B, G, R, A]` (`0xAABBGGRR`) -> `[R, G, B, 0xFF]` (`0xFFBBGGRR` swapped R<->B):
@@ -459,6 +465,8 @@ private:
         }
     }
 
+    int rawW_ = kW;
+    int rawH_ = kH;
     int bpp_ = 4;
     bool swapRB_ = true;
     bool swapLocked_ = false;
@@ -467,6 +475,7 @@ private:
     int64_t lastShmGrabMs_ = 0;
     int64_t lastJpegPubMs_ = 0;
     std::vector<uint8_t> rawBuf_;
+    std::vector<uint8_t> srcRgbaBuf_;
     std::vector<uint8_t> rgb24Buf_;
 };
 
@@ -946,10 +955,10 @@ int main(int argc, char** argv) {
         char buf[2400];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.0\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.1\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
             "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
-            "\"capture_mode\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\","
+            "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_connected\":%s,\"hud_target\":\"%s\","
             "\"scene\":\"%s\",\"turn_dist\":%d,\"lights\":\"%s\",\"cam_limit\":%d,\"cam_dist\":%d,"
             "\"int_active\":%s,\"int_avg\":%d,\"int_rem\":%d,\"ball_over\":%s,"
             "\"car_speed\":%d,\"speed_src\":\"%s\",\"rpm\":%d,\"gear\":\"%s\",\"throttle\":%d,\"brake\":%d,\"autohold\":%s,\"oil_c\":%d,\"coolant_c\":%d,\"lat_mg\":%d,\"lon_mg\":%d,\"overspeed\":%s,"
@@ -969,6 +978,7 @@ int main(int argc, char** argv) {
             cfg.debugLog ? "true" : "false",
             cfg.offsetX, cfg.offsetY, cfg.captureFps,
             grabber.modeName(),
+            grabber.detectedRawW(), grabber.detectedRawH(),
             hudClient.isConnected() ? "true" : "false",
             hudClient.hudTargetState().c_str(),
             sceneNames[(int)hudState.mode],
