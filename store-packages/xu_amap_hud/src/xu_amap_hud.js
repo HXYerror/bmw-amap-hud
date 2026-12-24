@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.1';
+const VERSION = '0.8.3';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -20,8 +20,9 @@ const COMP_OVERSPEED = 'xahOverspeed';
 const COMP_TACH      = 'xahTach';
 const COMP_PEDALS    = 'xahPedals';
 const COMP_TEMPS     = 'xahTemps';
-const COMP_AMBIENT   = 'xahAmbient';
-const COMP_DEBUG_LOG = 'xahDebugLog';
+const COMP_AMBIENT     = 'xahAmbient';
+const COMP_SCREENSHOTS = 'xahScreenshots';
+const COMP_DEBUG_LOG   = 'xahDebugLog';
 const COMP_STATE     = 'xahState';
 const COMP_LIVE      = 'xahLive';
 const COMP_PERF      = 'xahPerf';
@@ -1156,7 +1157,7 @@ class AmapHudControlApp extends OnlineApp {
         if (!this._state) return Promise.reject(new Error(`Missing RHMI state ${STATE_NAME}`));
 
         const names = [
-            COMP_HEADER, COMP_ENABLE, COMP_TURN, COMP_LIGHT, COMP_CAM, COMP_OVERSPEED, COMP_TACH, COMP_PEDALS, COMP_TEMPS, COMP_AMBIENT, COMP_DEBUG_LOG,
+            COMP_HEADER, COMP_ENABLE, COMP_TURN, COMP_LIGHT, COMP_CAM, COMP_OVERSPEED, COMP_TACH, COMP_PEDALS, COMP_TEMPS, COMP_AMBIENT, COMP_SCREENSHOTS, COMP_DEBUG_LOG,
             COMP_STATE, COMP_LIVE, COMP_PERF,
             COMP_POS_HEAD, COMP_POS_INFO, COMP_MOVE_UP, COMP_MOVE_DOWN, COMP_MOVE_LEFT, COMP_MOVE_RIGHT, COMP_MOVE_RESET,
             COMP_HINT
@@ -1200,6 +1201,10 @@ class AmapHudControlApp extends OnlineApp {
         this._bind(COMP_AMBIENT, () => {
             delete this._written['selected:' + COMP_AMBIENT];
             this._sendCmd({ cmd: 'toggle_ambient' });
+        });
+        this._bind(COMP_SCREENSHOTS, () => {
+            delete this._written['selected:' + COMP_SCREENSHOTS];
+            this._sendCmd({ cmd: 'toggle_screenshots' });
         });
         this._bind(COMP_DEBUG_LOG, () => {
             delete this._written['selected:' + COMP_DEBUG_LOG];
@@ -1410,17 +1415,18 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.1 (多分辨率中控自适应 · 路卡居中 · 红绿灯零断流)');
-        this._setSelected(COMP_ENABLE,    online ? !!s.enabled : true);
-        this._setSelected(COMP_TURN,      online ? !!s.show_turn : true);
-        this._setSelected(COMP_LIGHT,     online ? !!s.show_light : true);
-        this._setSelected(COMP_CAM,       online ? !!s.show_cam : true);
-        this._setSelected(COMP_OVERSPEED, online ? s.show_overspeed !== false : true);
-        this._setSelected(COMP_TACH,      online ? s.show_tach !== false : true);
-        this._setSelected(COMP_PEDALS,    online ? s.show_pedals !== false : true);
-        this._setSelected(COMP_TEMPS,     online ? s.show_temps !== false : true);
-        this._setSelected(COMP_AMBIENT,   online ? s.ambient_sync !== false : true);
-        this._setSelected(COMP_DEBUG_LOG, online ? !!s.debug_log : false);
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.3 (全昼夜分屏多车道 · 单引擎防黑屏版)');
+        this._setSelected(COMP_ENABLE,      online ? !!s.enabled : true);
+        this._setSelected(COMP_TURN,        online ? !!s.show_turn : true);
+        this._setSelected(COMP_LIGHT,       online ? !!s.show_light : true);
+        this._setSelected(COMP_CAM,         online ? !!s.show_cam : true);
+        this._setSelected(COMP_OVERSPEED,   online ? s.show_overspeed !== false : true);
+        this._setSelected(COMP_TACH,        online ? s.show_tach !== false : true);
+        this._setSelected(COMP_PEDALS,      online ? s.show_pedals !== false : true);
+        this._setSelected(COMP_TEMPS,       online ? s.show_temps !== false : true);
+        this._setSelected(COMP_AMBIENT,     online ? s.ambient_sync !== false : true);
+        this._setSelected(COMP_SCREENSHOTS, online ? !!s.usb_screenshots : false);
+        this._setSelected(COMP_DEBUG_LOG,   online ? !!s.debug_log : false);
 
         const ox = (online && typeof s.offset_x === 'number') ? s.offset_x : 0;
         const oy = (online && typeof s.offset_y === 'number') ? s.offset_y : 0;
@@ -1433,7 +1439,13 @@ class AmapHudControlApp extends OnlineApp {
             return;
         }
 
-        const hudConn = s.hud_connected ? `已连接 cluster-render (${s.hud_target})` : '等待 cluster-render 服务';
+        const hudResStr = s.hud_res ? ` ${s.hud_res}` : '';
+        const parkedHint = (s.hud_target === 'parked' || s.hud_layer === 'waiting')
+            ? ' [提示: 原厂导航或Apple地图占用HUD槽位，结束原厂导航后自动显示]'
+            : '';
+        const hudConn = s.hud_connected
+            ? `已连接 cluster-render (${s.hud_target}${hudResStr})${parkedHint}`
+            : '等待 cluster-render 服务';
         this._writeText(COMP_STATE, `HUD 状态: ${s.enabled ? sceneText(s.scene) : '已手动关闭'} | ${hudConn}`);
 
         const camStr = s.cam_limit > 0
@@ -1458,10 +1470,12 @@ class AmapHudControlApp extends OnlineApp {
             COMP_LIVE,
             `实时: 车速 ${spdStr}${ptStr}${pedStr}${tempStr}${gBallStr}${distStr} | 红绿灯 [${s.lights}] | ${camStr} | 车道 ${s.lanes}${ambLabel}`
         );
-        const cidStr = s.cid_res ? ` | 屏幕 ${s.cid_res}` : '';
+        const cidStr = s.cid_res ? ` | 中控 ${s.cid_res}` : '';
+        const hudStr = s.hud_res ? ` | HUD ${s.hud_res}` : '';
+        const snapStr = s.usb_screenshots ? ` | 异步截屏已存 ${s.usb_saved || 0}张` : '';
         this._writeText(
             COMP_PERF,
-            `性能: 视觉识别 ${s.vision_ms} ms | CPU ${s.cpu_pct}% | 私有内存 ${s.anon_mb} MB | 模式 ${s.capture_mode}${cidStr}`
+            `性能: 视觉识别 ${s.vision_ms} ms | CPU ${s.cpu_pct}% | 私有内存 ${s.anon_mb} MB | 模式 ${s.capture_mode}${cidStr}${hudStr}${snapStr}`
         );
     }
 

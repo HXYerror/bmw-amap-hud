@@ -26,15 +26,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <condition_variable>
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <jpeglib.h>
@@ -74,7 +78,8 @@ struct DaemonConfig {
     bool showPedals = true;
     bool showTemps = true;
     bool ambientSync = true;
-    bool debugLog = true;
+    bool usbScreenshots = false; // Built-in 1fps USB frame recorder (default OFF -> ZERO USB I/O & ZERO extra grabber!)
+    bool debugLog = false;       // Diagnostic log to USB (default OFF)
     int offsetX = 0;
     int offsetY = 0;
     int captureFps = 4;
@@ -129,11 +134,12 @@ void loadConfig(const std::string& path, DaemonConfig& cfg) {
     cfg.showPedals         = getJsonBool(s, "show_pedals", cfg.showPedals);
     cfg.showTemps          = (schemaVer >= 2) ? getJsonBool(s, "show_temps", cfg.showTemps) : true;
     cfg.ambientSync        = getJsonBool(s, "ambient_sync", cfg.ambientSync);
-    cfg.debugLog           = getJsonBool(s, "debug_log", cfg.debugLog);
+    cfg.usbScreenshots     = (schemaVer >= 3) ? getJsonBool(s, "usb_screenshots", false) : false;
+    cfg.debugLog           = (schemaVer >= 3) ? getJsonBool(s, "debug_log", false) : false;
     cfg.offsetX            = std::clamp(getJsonInt(s, "offset_x", cfg.offsetX), -180, 180);
     cfg.offsetY            = std::clamp(getJsonInt(s, "offset_y", cfg.offsetY), -120, 120);
     cfg.captureFps         = std::clamp(getJsonInt(s, "fps", cfg.captureFps), 2, 8);
-    if (schemaVer < 2) {
+    if (schemaVer < 3) {
         saveConfig(path, cfg);
     }
 }
@@ -144,8 +150,8 @@ void saveConfig(const std::string& path, const DaemonConfig& cfg) {
     if (!f) return;
     std::fprintf(
         f,
-        "{\n  \"schema_ver\": 2,\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
-        "  \"show_overspeed\": %s,\n  \"show_tach\": %s,\n  \"show_pedals\": %s,\n  \"show_temps\": %s,\n  \"ambient_sync\": %s,\n  \"debug_log\": %s,\n  \"offset_x\": %d,\n  \"offset_y\": %d,\n  \"fps\": %d\n}\n",
+        "{\n  \"schema_ver\": 3,\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
+        "  \"show_overspeed\": %s,\n  \"show_tach\": %s,\n  \"show_pedals\": %s,\n  \"show_temps\": %s,\n  \"ambient_sync\": %s,\n  \"usb_screenshots\": %s,\n  \"debug_log\": %s,\n  \"offset_x\": %d,\n  \"offset_y\": %d,\n  \"fps\": %d\n}\n",
         cfg.enabled ? "true" : "false",
         cfg.showTurnAndLanes ? "true" : "false",
         cfg.showTrafficLight ? "true" : "false",
@@ -155,6 +161,7 @@ void saveConfig(const std::string& path, const DaemonConfig& cfg) {
         cfg.showPedals ? "true" : "false",
         cfg.showTemps ? "true" : "false",
         cfg.ambientSync ? "true" : "false",
+        cfg.usbScreenshots ? "true" : "false",
         cfg.debugLog ? "true" : "false",
         cfg.offsetX, cfg.offsetY, cfg.captureFps
     );
@@ -268,16 +275,13 @@ public:
 
     void stop() {
         ::unlink("/dev/shm/xu-amap-hud/snap.rgb");
-        ::unlink("/dev/shm/xu-amap-hud/latest.rgb");
-        ::unlink("/dev/shm/xu-amap-hud/latest.jpg");
-        ::unlink("/dev/shm/xu-amap-hud/latest.meta");
     }
 
-    // Atomically publish a 1920x720 JPEG (`latest.jpg`, ~100 KB) into `/dev/shm/xu-amap-hud/` at most once per 900ms
-    // so `xu-screen-capture` copies directly from RAM to USB without EVER spawning a second `winston-grabber`!
-    void maybePublishSharedJpeg(const uint8_t* rgba1920, int64_t nowMs) {
-        if (!rgba1920 || (nowMs - lastJpegPubMs_) < 900) return;
-        lastJpegPubMs_ = nowMs;
+    // Encode in-memory 1920x720 RGBA frame directly into a memory buffer (`outJpg`, ~100 KB) using fast `JDCT_IFAST`
+    // ONLY when the built-in USB Screenshot switch is turned ON! Zero disk/SHM writes when OFF!
+    void encodeJpegToMem(const uint8_t* rgba1920, std::vector<uint8_t>& outJpg) {
+        outJpg.clear();
+        if (!rgba1920) return;
 
         rgb24Buf_.resize((size_t)kW * kH * 3);
         const uint8_t* s = rgba1920;
@@ -289,16 +293,13 @@ public:
             d[2] = s[2];
         }
 
-        const char* jpgTmp = "/dev/shm/xu-amap-hud/latest.jpg.tmp";
-        const char* jpgDst = "/dev/shm/xu-amap-hud/latest.jpg";
-        FILE* jf = std::fopen(jpgTmp, "wb");
-        if (!jf) return;
-
+        unsigned char* memBuf = nullptr;
+        unsigned long memSize = 0;
         struct jpeg_compress_struct cinfo{};
         struct jpeg_error_mgr jerr{};
         cinfo.err = jpeg_std_error(&jerr);
         jpeg_create_compress(&cinfo);
-        jpeg_stdio_dest(&cinfo, jf);
+        jpeg_mem_dest(&cinfo, &memBuf, &memSize);
         cinfo.image_width = kW;
         cinfo.image_height = kH;
         cinfo.input_components = 3;
@@ -315,23 +316,39 @@ public:
         }
         jpeg_finish_compress(&cinfo);
         jpeg_destroy_compress(&cinfo);
-        std::fclose(jf);
-        ::chmod(jpgTmp, 0644);
-        ::rename(jpgTmp, jpgDst);
+
+        if (memBuf && memSize > 0) {
+            outJpg.assign(memBuf, memBuf + memSize);
+        }
+        if (memBuf) {
+            std::free(memBuf);
+        }
     }
 
     // One-shot SHM capture (`winston-grabber -s center /dev/shm/xu-amap-hud/snap.rgb`):
+    // - SINGLE owner of `winston-grabber` on the entire head unit (no second capture daemon ever exists!).
     // - ZERO persistent FIFO pipe -> `winston-grabber` NEVER blocks in `write()` holding a Weston DRM/Wayland buffer!
-    // - Publishes `/dev/shm/xu-amap-hud/latest.rgb` + `latest.meta` atomically so `xu-screen-capture` never needs a second `winston-grabber`!
-    bool pollFrame(int fps, bool activeNavScene, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
-        int effectiveFps = activeNavScene ? std::clamp(fps, 2, 6) : 1;
-        int intervalMs = std::max(180, 1000 / std::max(1, effectiveFps));
-        if (consecutiveFail_ >= 3) {
-            intervalMs = std::max(intervalMs, 2000); // gentle backoff if Weston display is blank/transitioning
+    // - Adaptive load-aware backoff: backs off automatically if Weston surface grab takes > 180ms (e.g. RVC 360 camera switch).
+    bool pollFrame(int fps, bool activeNavScene, bool reverseGearOrCamera, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
+        if (reverseGearOrCamera) {
+            return false; // NEVER touch Weston while driver is in Reverse (`R`) / 360 Panoramic Camera!
+        }
+        int effectiveFps = activeNavScene ? std::clamp(fps, 2, 4) : 1;
+        int intervalMs = activeNavScene ? std::max(250, 1000 / std::max(1, effectiveFps)) : 1200;
+        if (lastGrabElapsedMs_ > 320) {
+            intervalMs = std::max(intervalMs, 1500); // Weston busy (e.g. camera / resolution transition) -> yield 1.5s!
+        } else if (lastGrabElapsedMs_ > 180) {
+            intervalMs = std::max(intervalMs, 750);
+        }
+        if (consecutiveFail_ >= 2) {
+            intervalMs = std::max(intervalMs, 2500); // gentle backoff if Weston display is blank/transitioning
         }
         if (nowMs - lastShmGrabMs_ < intervalMs) return false;
-        lastShmGrabMs_ = nowMs;
-        bool ok = grabSingleShmRgb(outRgba1920, nowMs);
+        int64_t g0 = monoMs();
+        bool ok = grabSingleShmRgb(outRgba1920);
+        int64_t g1 = monoMs();
+        lastGrabElapsedMs_ = g1 - g0;
+        lastShmGrabMs_ = g1; // Measure rest gap strictly AFTER `winston-grabber` exits so Weston always breathes!
         if (ok) {
             consecutiveFail_ = 0;
         } else {
@@ -341,12 +358,9 @@ public:
     }
 
 private:
-    bool grabSingleShmRgb(std::vector<uint8_t>& outRgba, int64_t nowMs) {
+    bool grabSingleShmRgb(std::vector<uint8_t>& outRgba) {
         ::mkdir("/dev/shm/xu-amap-hud", 0755);
         const char* shmFile = "/dev/shm/xu-amap-hud/snap.rgb";
-        const char* latestRgb = "/dev/shm/xu-amap-hud/latest.rgb";
-        const char* latestMetaTmp = "/dev/shm/xu-amap-hud/latest.meta.tmp";
-        const char* latestMeta = "/dev/shm/xu-amap-hud/latest.meta";
         ::unlink(shmFile);
 
         pid_t c = ::fork();
@@ -367,13 +381,13 @@ private:
 
         int st = 0;
         int waitedMs = 0;
-        while (waitedMs < 1500) {
+        while (waitedMs < 1200) {
             pid_t r = ::waitpid(c, &st, WNOHANG);
             if (r == c) break;
             ::usleep(5000);
             waitedMs += 5;
         }
-        if (waitedMs >= 1500) {
+        if (waitedMs >= 1200) {
             ::kill(-c, SIGKILL);
             ::waitpid(c, &st, 0);
             ::unlink(shmFile);
@@ -385,7 +399,10 @@ private:
         }
 
         struct stat sb{};
-        if (::stat(shmFile, &sb) != 0 || sb.st_size <= 0) return false;
+        if (::stat(shmFile, &sb) != 0 || sb.st_size <= 0) {
+            ::unlink(shmFile);
+            return false;
+        }
         int srcW = 0, srcH = 0, detectedBpp = 0;
         if (!AmapVisionDetector::inferRawFrameDimensions((uint64_t)sb.st_size, srcW, srcH, detectedBpp)) {
             ::unlink(shmFile);
@@ -403,26 +420,9 @@ private:
         }
         size_t rd = std::fread(rawBuf_.data(), 1, rawBuf_.size(), f);
         std::fclose(f);
+        ::unlink(shmFile); // Free `/dev/shm` immediately — zero lingering 5.5 MB duplicate SHM files!
         if (rd != rawBuf_.size()) {
-            ::unlink(shmFile);
             return false;
-        }
-
-        // Atomically expose latest raw frame in `/dev/shm/xu-amap-hud/latest.rgb` (`0644`) so `xu-screen-capture`
-        // or diagnostics can read without spawning a competing `winston-grabber` client against Weston!
-        ::chmod(shmFile, 0644);
-        if (::rename(shmFile, latestRgb) == 0) {
-            FILE* mf = std::fopen(latestMetaTmp, "wb");
-            if (mf) {
-                std::fprintf(mf, "{\"seq\":%llu,\"mono_ms\":%lld,\"w\":%d,\"h\":%d,\"bpp\":%d,\"swap_rb\":%s}\n",
-                             (unsigned long long)(framesRead_ + 1), (long long)nowMs,
-                             srcW, srcH, detectedBpp, swapRB_ ? "true" : "false");
-                std::fclose(mf);
-                ::chmod(latestMetaTmp, 0644);
-                ::rename(latestMetaTmp, latestMeta);
-            }
-        } else {
-            ::unlink(shmFile);
         }
 
         if (detectedBpp == 4 && !swapLocked_) {
@@ -473,10 +473,192 @@ private:
     int consecutiveFail_ = 0;
     uint64_t framesRead_ = 0;
     int64_t lastShmGrabMs_ = 0;
-    int64_t lastJpegPubMs_ = 0;
+    int64_t lastGrabElapsedMs_ = 0;
     std::vector<uint8_t> rawBuf_;
     std::vector<uint8_t> srcRgbaBuf_;
     std::vector<uint8_t> rgb24Buf_;
+};
+
+// Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no USB stick is mounted)
+std::string findMountedUsbCapturesDir() {
+    DIR* md = ::opendir("/media");
+    if (!md) return {};
+    std::string usbDir;
+    std::string fallbackDir;
+    while (struct dirent* de = ::readdir(md)) {
+        if (de->d_name[0] == '.') continue;
+        std::string root = std::string("/media/") + de->d_name;
+        struct stat rsb{};
+        if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
+        if (::access(root.c_str(), W_OK) != 0) continue;
+        std::string cand = root + "/bmw_captures";
+        struct stat sb{};
+        if (::stat(cand.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            usbDir = cand;
+            break;
+        }
+        if (fallbackDir.empty()) fallbackDir = cand;
+    }
+    ::closedir(md);
+    if (usbDir.empty() && !fallbackDir.empty()) {
+        ::mkdir(fallbackDir.c_str(), 0755);
+        struct stat sb{};
+        if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            usbDir = fallbackDir;
+        }
+    }
+    return usbDir;
+}
+
+// Non-blocking Async USB Screenshot Writer (Drop-Latest Single-Slot Queue):
+// - Default OFF (`cfg.usbScreenshots == false`): worker sleeps on condvar with 0% CPU and 0 I/O!
+// - When ON: reuses the exact RGBA frame ALREADY grabbed by `GrabberStream` (at most 1fps),
+//   writes to USB in a background thread WITHOUT blocking the main HUD loop and WITHOUT `fsync()`,
+//   dropping frames cleanly if ExFAT USB flash GC ever stalls!
+class AsyncUsbScreenshotWriter {
+public:
+    AsyncUsbScreenshotWriter() {
+        worker_ = std::thread([this]() { workerLoop(); });
+    }
+
+    ~AsyncUsbScreenshotWriter() {
+        shutdown();
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_) return;
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void setEnabled(bool en) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!en) {
+            pendingJpg_.clear();
+            sessionDir_.clear();
+            savedFrames_ = 0;
+        }
+    }
+
+    bool tryEnqueueFrame(GrabberStream& grabber, const uint8_t* rgba1920, int64_t nowMs) {
+        if (!rgba1920 || (nowMs - lastEnqueueMs_) < 1000) return false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!pendingJpg_.empty()) {
+                // Previous USB write is still in progress (ExFAT GC stall) -> drop frame immediately, zero stall!
+                return false;
+            }
+        }
+        std::vector<uint8_t> jpg;
+        grabber.encodeJpegToMem(rgba1920, jpg);
+        if (jpg.size() < 1024) return false;
+        lastEnqueueMs_ = nowMs;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pendingJpg_ = std::move(jpg);
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    uint64_t savedCount() const {
+        return savedAtomic_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void workerLoop() {
+        while (true) {
+            std::vector<uint8_t> jpg;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !pendingJpg_.empty(); });
+                if (stop_) break;
+                jpg = std::move(pendingJpg_);
+                pendingJpg_.clear();
+            }
+            writeOneJpgToUsb(jpg);
+        }
+    }
+
+    void writeOneJpgToUsb(const std::vector<uint8_t>& jpg) {
+        std::string usbCaptures = findMountedUsbCapturesDir();
+        if (usbCaptures.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            sessionDir_.clear();
+            return;
+        }
+
+        // Pause automatically if USB free space < 512 MiB
+        struct statvfs vfs{};
+        if (::statvfs(usbCaptures.c_str(), &vfs) == 0) {
+            uint64_t freeMb = ((uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize) / (1024ULL * 1024ULL);
+            if (freeMb < 512) return;
+        }
+
+        std::string curSession;
+        uint64_t idx = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (sessionDir_.empty() || sessionDir_.find(usbCaptures) != 0 || ::access(sessionDir_.c_str(), W_OK) != 0) {
+                std::time_t tt = std::time(nullptr);
+                struct tm tmv{};
+                ::gmtime_r(&tt, &tmv);
+                char sname[96];
+                if (tmv.tm_year + 1900 >= 2024) {
+                    std::snprintf(sname, sizeof(sname), "/session_%04d%02d%02d_%02d%02d%02d",
+                                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                } else {
+                    std::snprintf(sname, sizeof(sname), "/session_boot_%lld", (long long)(monoMs() / 1000));
+                }
+                sessionDir_ = usbCaptures + sname;
+                ::mkdir(sessionDir_.c_str(), 0755);
+                savedFrames_ = 0;
+            }
+            curSession = sessionDir_;
+            idx = savedFrames_;
+        }
+
+        auto wallNow = std::chrono::system_clock::now();
+        auto msPart = std::chrono::duration_cast<std::chrono::milliseconds>(wallNow.time_since_epoch()).count() % 1000;
+        std::time_t tt = std::chrono::system_clock::to_time_t(wallNow);
+        struct tm tmv{};
+        ::gmtime_r(&tt, &tmv);
+        char fname[128];
+        std::snprintf(fname, sizeof(fname), "/frame_%06llu_%04d%02d%02d_%02d%02d%02d_%03lld.jpg",
+                      (unsigned long long)idx,
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (long long)msPart);
+
+        std::string tmpPath = curSession + "/_capturing_tmp.jpg";
+        std::string dstPath = curSession + fname;
+        if (FILE* f = std::fopen(tmpPath.c_str(), "wb")) {
+            size_t wr = std::fwrite(jpg.data(), 1, jpg.size(), f);
+            std::fflush(f);
+            std::fclose(f); // Intentionally NO `fsync()` — lets Linux page cache coalesce ExFAT writes smoothly!
+            if (wr == jpg.size() && ::rename(tmpPath.c_str(), dstPath.c_str()) == 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                savedFrames_++;
+                savedAtomic_.store(savedFrames_, std::memory_order_relaxed);
+            } else {
+                ::unlink(tmpPath.c_str());
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::vector<uint8_t> pendingJpg_;
+    std::string sessionDir_;
+    uint64_t savedFrames_ = 0;
+    std::atomic<uint64_t> savedAtomic_{0};
+    int64_t lastEnqueueMs_ = 0;
+    std::thread worker_;
 };
 
 // Lookup group GID directly from `/etc/group` (avoids glibc NSS `getgrnam` dlopen in static binaries!)
@@ -634,6 +816,7 @@ int main(int argc, char** argv) {
     HudTemporalTracker tracker;
     ClusterRenderClient hudClient(renderSock, "xu_amap_hud");
     GrabberStream grabber;
+    AsyncUsbScreenshotWriter usbScreenWriter;
     ResourceGuard guard;
     ControlServer ctl;
     ctl.openServer("/dev/shm/xu-amap-hud", "/dev/shm/xu-amap-hud/ctl.sock");
@@ -695,42 +878,12 @@ int main(int argc, char** argv) {
     int64_t demoUntilMs = 0;
     int64_t lastUsbLogMs = 0;
 
-    auto findUsbCapturesDir = []() -> std::string {
-        DIR* md = ::opendir("/media");
-        if (!md) return {};
-        std::string usbDir;
-        std::string fallbackDir;
-        while (struct dirent* de = ::readdir(md)) {
-            if (de->d_name[0] == '.') continue;
-            std::string root = std::string("/media/") + de->d_name;
-            struct stat rsb{};
-            if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
-            if (::access(root.c_str(), W_OK) != 0) continue;
-            std::string cand = root + "/bmw_captures";
-            struct stat sb{};
-            if (::stat(cand.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-                usbDir = cand; // Prefer an already-active `bmw_captures` USB volume!
-                break;
-            }
-            if (fallbackDir.empty()) fallbackDir = cand;
-        }
-        ::closedir(md);
-        if (usbDir.empty() && !fallbackDir.empty()) {
-            ::mkdir(fallbackDir.c_str(), 0755);
-            struct stat sb{};
-            if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-                usbDir = fallbackDir;
-            }
-        }
-        return usbDir;
-    };
-
     auto maybeDumpSomeipInterfacesToUsb = [&]() {
-        if (dumpedSomeipIfDb) return;
-        std::string usbDir = findUsbCapturesDir();
+        if (!cfg.debugLog || dumpedSomeipIfDb) return;
+        std::string usbDir = findMountedUsbCapturesDir();
         if (usbDir.empty()) return;
         // Copy MGU's official SOME/IP interface schema (`/etc/oap/someip/someip-interfaces.json`) once onto USB
-        // so every vehicle/powertrain/kombi attribute on this exact firmware is 100% documented!
+        // ONLY when user explicitly turns `debugLog` ON!
         std::string dstPath = usbDir + "/someip_interfaces_mgu.json";
         struct stat dsb{};
         if (::stat(dstPath.c_str(), &dsb) == 0 && dsb.st_size > 1024) {
@@ -750,7 +903,6 @@ int main(int argc, char** argv) {
                 std::fwrite(cbuf, 1, n, df);
             }
             std::fflush(df);
-            ::fsync(::fileno(df));
             std::fclose(df);
         }
         std::fclose(sf);
@@ -758,7 +910,8 @@ int main(int argc, char** argv) {
     };
 
     auto appendProbeToUsb = [&](const std::string& rawJsonLine) {
-        std::string usbDir = findUsbCapturesDir();
+        if (!cfg.debugLog) return;
+        std::string usbDir = findMountedUsbCapturesDir();
         if (usbDir.empty()) return;
         std::string pPath = usbDir + "/someip_vehicle_probe.jsonl";
         struct stat psb{};
@@ -767,12 +920,11 @@ int main(int argc, char** argv) {
         if (!pf) return;
         std::fprintf(pf, "%s\n", rawJsonLine.c_str());
         std::fflush(pf);
-        ::fsync(::fileno(pf));
         std::fclose(pf);
     };
 
     auto appendUsbDiagLog = [&](const std::string& statusJson) {
-        std::string usbDir = findUsbCapturesDir();
+        std::string usbDir = findMountedUsbCapturesDir();
         if (usbDir.empty()) return;
 
         std::string logPath = usbDir + "/amap_hud_debug.log";
@@ -795,7 +947,6 @@ int main(int argc, char** argv) {
             std::fprintf(lf, "  [cr-status] %.420s\n", sbuf);
         }
         std::fflush(lf);
-        ::fsync(::fileno(lf));
         std::fclose(lf);
     };
 
@@ -842,6 +993,11 @@ int main(int argc, char** argv) {
     };
 
     auto maybeSampleAndFlushGforceUsb = [&](int64_t nowMs, bool forceFlush) {
+        if (!cfg.debugLog && !cfg.usbScreenshots) {
+            // Default OFF: perform 100% ZERO USB disk writes so ExFAT flash GC can NEVER stall the kernel!
+            gforceCsvBuf.clear();
+            return;
+        }
         int latMg = getFreshSomeipLatMg(nowMs);
         int lonMg = getFreshSomeipLonMg(nowMs);
         int spd = getFreshSomeipSpeed(nowMs);
@@ -875,7 +1031,7 @@ int main(int argc, char** argv) {
 
         if (!gforceCsvBuf.empty() && (forceFlush || (nowMs - lastGforceFlushMs) >= 3000 || gforceCsvBuf.size() >= 4096)) {
             lastGforceFlushMs = nowMs;
-            std::string usbDir = findUsbCapturesDir();
+            std::string usbDir = findMountedUsbCapturesDir();
             if (usbDir.empty()) {
                 // No USB stick inserted: cap ring buffer so RAM never grows, never touch eMMC!
                 if (gforceCsvBuf.size() > 16384) gforceCsvBuf.erase(0, gforceCsvBuf.size() - 8192);
@@ -911,8 +1067,7 @@ int main(int argc, char** argv) {
                 }
                 std::fwrite(gforceCsvBuf.data(), 1, gforceCsvBuf.size(), gf);
                 std::fflush(gf);
-                ::fsync(::fileno(gf));
-                std::fclose(gf);
+                std::fclose(gf); // Intentionally NO `fsync()` on USB ExFAT!
                 gforceCsvBuf.clear();
             }
         }
@@ -952,13 +1107,13 @@ int main(int argc, char** argv) {
             if (c == '"') safeSavedAmb.push_back('\'');
             else if (c != '\n' && c != '\r' && c != '\\') safeSavedAmb.push_back(c);
         }
-        char buf[2400];
+        char buf[2560];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.1\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.3\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
-            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
-            "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_connected\":%s,\"hud_target\":\"%s\","
+            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
+            "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_res\":\"%dx%d\",\"hud_backend\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\",\"hud_layer\":\"%s\","
             "\"scene\":\"%s\",\"turn_dist\":%d,\"lights\":\"%s\",\"cam_limit\":%d,\"cam_dist\":%d,"
             "\"int_active\":%s,\"int_avg\":%d,\"int_rem\":%d,\"ball_over\":%s,"
             "\"car_speed\":%d,\"speed_src\":\"%s\",\"rpm\":%d,\"gear\":\"%s\",\"throttle\":%d,\"brake\":%d,\"autohold\":%s,\"oil_c\":%d,\"coolant_c\":%d,\"lat_mg\":%d,\"lon_mg\":%d,\"overspeed\":%s,"
@@ -975,12 +1130,17 @@ int main(int argc, char** argv) {
             cfg.ambientSync ? "true" : "false",
             ambState,
             safeSavedAmb.c_str(),
+            cfg.usbScreenshots ? "true" : "false",
+            (unsigned long long)usbScreenWriter.savedCount(),
             cfg.debugLog ? "true" : "false",
             cfg.offsetX, cfg.offsetY, cfg.captureFps,
             grabber.modeName(),
             grabber.detectedRawW(), grabber.detectedRawH(),
+            hudClient.hudWidth(), hudClient.hudHeight(),
+            hudClient.backend().c_str(),
             hudClient.isConnected() ? "true" : "false",
             hudClient.hudTargetState().c_str(),
+            hudClient.layerState().c_str(),
             sceneNames[(int)hudState.mode],
             hudState.turnDistanceMeters,
             lightsDesc,
@@ -1013,9 +1173,20 @@ int main(int argc, char** argv) {
 
     LaneBarResult lastTurnLanes;
     int64_t lastTurnSeenMs = 0;
+    int lastActiveHudW = hudClient.hudWidth();
+    int lastActiveHudH = hudClient.hudHeight();
+    bool wasHudConnected = false;
     while (!gStop.load()) {
         int64_t now = monoMs();
         hudClient.tick(now);
+        const bool nowHudConnected = hudClient.isConnected();
+        const int curHudW = hudClient.hudWidth();
+        const int curHudH = hudClient.hudHeight();
+        const bool hudGeometryChanged = (nowHudConnected && !wasHudConnected) ||
+                                        (curHudW != lastActiveHudW || curHudH != lastActiveHudH);
+        wasHudConnected = nowHudConnected;
+        lastActiveHudW = curHudW;
+        lastActiveHudH = curHudH;
 
         // 1. Watchdog check every 1000ms (zero false positives)
         if (now - lastWatchdogMs >= 1000) {
@@ -1026,7 +1197,7 @@ int main(int argc, char** argv) {
                 if (++anonBreachStreak >= 3) {
                     std::fprintf(stderr, "Resource guard stop: RssAnon %.1f MB > 160 MB\n", health.selfAnonMb);
                     maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                    hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
                     grabber.stop();
                     return 99;
                 }
@@ -1038,7 +1209,7 @@ int main(int argc, char** argv) {
                 if (++cpuBreachStreak >= 10) {
                     std::fprintf(stderr, "Resource guard stop: CPU %.1f%% > 65%% for 10s\n", health.cpuPct1Core);
                     maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                    hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
                     grabber.stop();
                     return 99;
                 }
@@ -1048,7 +1219,7 @@ int main(int argc, char** argv) {
 
             if (health.sysAvailMb < 100.0) {
                 maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
                 grabber.stop();
                 return 99;
             } else if (health.sysAvailMb < 200.0) {
@@ -1089,6 +1260,11 @@ int main(int argc, char** argv) {
             else if (cmd == "clear_ambient") {
                 savedAmbientJson.clear();
                 ::unlink(ambientBackupPath.c_str());
+            }
+            else if (cmd == "toggle_screenshots") {
+                cfg.usbScreenshots = !cfg.usbScreenshots;
+                usbScreenWriter.setEnabled(cfg.usbScreenshots);
+                cfgDirty = true;
             }
             else if (cmd == "toggle_log") { cfg.debugLog = !cfg.debugLog; cfgDirty = true; }
             else if (cmd == "car_speed") {
@@ -1174,18 +1350,20 @@ int main(int argc, char** argv) {
             saveConfig(configPath, cfg);
             if (!cfg.enabled) {
                 grabber.stop();
+                usbScreenWriter.setEnabled(false);
                 tracker.reset();
                 hudState = {};
                 maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
             }
             ctl.broadcast(buildStatusJson());
         }
 
         if (!cfg.enabled || lowMemPaused) {
             grabber.stop();
+            usbScreenWriter.setEnabled(false);
             maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+            hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
             ::usleep(100000);
             continue;
         }
@@ -1198,9 +1376,18 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // 3. Poll non-blocking one-shot SHM frame (4fps when CarPlay Amap is active, 1fps idle probe otherwise)
+        // 3. Poll non-blocking one-shot SHM frame (4fps when CarPlay Amap is active, 1.2s idle probe otherwise, 0Hz in Reverse!)
         bool activeNavScene = (hudState.mode == SceneMode::AmapNavigating || hudState.mode == SceneMode::AmapCruise);
-        bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, rgba1920, now);
+        bool inReverseGear = (liveSomeipGear[0] == 'R' && (now - liveSomeipGearMs) <= 60000);
+        if (inReverseGear && hudState.visible) {
+            // Driver shifted into Reverse (`R` / 360 camera) -> immediately hide HUD nav overlay and release Weston!
+            tracker.reset();
+            hudState = {};
+            lastTurn = {};
+            lastTurnLanes = {};
+            hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
+        }
+        bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, inReverseGear, rgba1920, now);
         bool needHudRender = false;
 
         int extSpeed = getFreshSomeipSpeed(now);
@@ -1220,7 +1407,9 @@ int main(int argc, char** argv) {
                     lastRaw = std::move(altFp);
                 }
             }
-            grabber.maybePublishSharedJpeg(rgba1920.data(), now);
+            if (cfg.usbScreenshots) {
+                usbScreenWriter.tryEnqueueFrame(grabber, rgba1920.data(), now);
+            }
             lastVisionMs = lastRaw.elapsedMicros / 1000.0;
             hudState = tracker.update(lastRaw, now, extSpeed, true);
             fillFreshPowertrain(hudState, now);
@@ -1268,7 +1457,7 @@ int main(int argc, char** argv) {
 
         // Always render powertrain/pedals telemetry (`ZONE C`) on HUD whenever enabled and fresh SOME/IP data is present,
         // EVEN when CarPlay Amap is NOT on screen (`!hudState.visible`, e.g. BMW home screen / Apple Music / Cruise)!
-        if (powertrainChanged) {
+        if (powertrainChanged || hudGeometryChanged) {
             fillFreshPowertrain(hudState, now);
             needHudRender = true;
         }
@@ -1279,6 +1468,9 @@ int main(int argc, char** argv) {
 
         if (needHudRender || inDemo) {
             HudLayoutConfig lcfg;
+            lcfg.canvasW   = curHudW;
+            lcfg.canvasH   = curHudH;
+            lcfg.isIdrive8 = (hudClient.backend() == "id8");
             lcfg.offsetX = cfg.offsetX;
             lcfg.offsetY = cfg.offsetY;
             lcfg.showTurnAndLanes   = cfg.showTurnAndLanes;
@@ -1319,7 +1511,7 @@ int main(int argc, char** argv) {
                                       (lcfg.showTemps && (renderState.oilTempC > -100 || renderState.coolantTempC > -100));
             if (!renderState.visible && !hasActiveTelemetry) {
                 maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+                hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
             } else {
                 HudCanvasRenderer::renderHud800x480(renderState, lastTurn, lcfg, hud800);
                 // Check if any pixel in `hud800` is non-transparent (`alpha > 0`) via 32-bit word scan:
@@ -1329,7 +1521,7 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < npx; ++i) {
                     if (p32[i] >= 0x01000000u) { anyVisiblePx = true; break; }
                 }
-                hudClient.updateHudLayer(anyVisiblePx, hud800.data(), 800, 480, true);
+                hudClient.updateHudLayer(anyVisiblePx, hud800.data(), curHudW, curHudH, true);
             }
             const char* curAmb = computeAmbientTarget();
             if (framesProcessed % 4 == 0 || lastBroadcastAmbient != curAmb) {
@@ -1352,7 +1544,8 @@ int main(int argc, char** argv) {
     }
 
     maybeSampleAndFlushGforceUsb(monoMs(), true);
-    hudClient.updateHudLayer(false, nullptr, 800, 480);
+    usbScreenWriter.shutdown();
+    hudClient.updateHudLayer(false, nullptr, hudClient.hudWidth(), hudClient.hudHeight());
     grabber.stop();
     return 0;
 }

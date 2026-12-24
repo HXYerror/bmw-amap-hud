@@ -52,6 +52,28 @@ ClusterRenderClient::~ClusterRenderClient() {
     closeSocket();
 }
 
+bool ClusterRenderClient::parseHudTargetSize(const std::string& targets, int& outW, int& outH) {
+    size_t pos = 0;
+    while (pos < targets.size()) {
+        size_t comma = targets.find(',', pos);
+        std::string item = (comma == std::string::npos) ? targets.substr(pos) : targets.substr(pos, comma - pos);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+        if (item.compare(0, 4, "hud:") == 0) {
+            unsigned tw = 0, th = 0;
+            if (std::sscanf(item.c_str() + 4, "%ux%u", &tw, &th) == 2 &&
+                tw >= 120 && tw <= 2048 && th >= 80 && th <= 1200) {
+                outW = (int)tw;
+                outH = (int)th;
+                return true;
+            }
+            return false;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return false;
+}
+
 void ClusterRenderClient::closeSocket() {
     if (fd_ >= 0) {
         ::close(fd_);
@@ -59,6 +81,8 @@ void ClusterRenderClient::closeSocket() {
     }
     ready_ = false;
     layerCreated_ = false;
+    layerW_ = 0;
+    layerH_ = 0;
     lastVisible_ = false;
     needFullUpload_ = true;
     inBuf_.clear();
@@ -76,6 +100,8 @@ bool ClusterRenderClient::tryConnect(int64_t nowMs) {
 
     int flags = ::fcntl(s, F_GETFL, 0);
     if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    int sndBuf = 2 * 1024 * 1024;
+    ::setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
 #ifdef SO_NOSIGPIPE
     int one = 1;
     ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -161,12 +187,29 @@ void ClusterRenderClient::readIncoming() {
 void ClusterRenderClient::handleJsonEvent(const std::string& json) {
     std::string ev = extractJsonStr(json, "ev");
     if (ev == "hello") {
+        std::string be = extractJsonStr(json, "backend");
+        if (!be.empty()) backend_ = be;
+        std::string targets = extractJsonStr(json, "targets");
+        int tw = 0, th = 0;
+        if (parseHudTargetSize(targets, tw, th)) {
+            if (tw != hudW_ || th != hudH_) {
+                hudW_ = tw;
+                hudH_ = th;
+            }
+        }
         ready_ = true;
         hudTargetState_ = "ready";
         needFullUpload_ = true;
     } else if (ev == "target") {
         if (extractJsonStr(json, "target") == "hud") {
             hudTargetState_ = extractJsonStr(json, "state");
+            // Also accept optional target `w`/`h` or `size` if a future cluster-render emits it dynamically
+            std::string sz = extractJsonStr(json, "size");
+            int tw = 0, th = 0;
+            if (!sz.empty() && parseHudTargetSize("hud:" + sz, tw, th) && (tw != hudW_ || th != hudH_)) {
+                hudW_ = tw;
+                hudH_ = th;
+            }
         }
     } else if (ev == "layer") {
         layerState_ = extractJsonStr(json, "state");
@@ -251,8 +294,21 @@ bool ClusterRenderClient::sendFrameRect(uint32_t ref, uint64_t frameId, int rx, 
 
 void ClusterRenderClient::updateHudLayer(bool visible, const uint8_t* rgba, int w, int h, bool yieldToPopups) {
     if (fd_ < 0 || !ready_) return;
+    if (w <= 0 || h <= 0) {
+        w = hudW_;
+        h = hudH_;
+    }
+
+    if (layerCreated_ && (w != layerW_ || h != layerH_)) {
+        // Target HUD dimensions changed (e.g. `0x323` 800x480 -> F-Series `0x373` 480x240): drop old layer & recreate cleanly
+        sendJson("{\"op\":\"drop\",\"ref\":1}");
+        layerCreated_ = false;
+        lastVisible_ = false;
+        needFullUpload_ = true;
+    }
 
     if (!layerCreated_) {
+        if (!visible) return; // Don't even allocate/claim a layer until we actually have visible pixels!
         char msg[360];
         std::snprintf(
             msg, sizeof(msg),
@@ -262,6 +318,8 @@ void ClusterRenderClient::updateHudLayer(bool visible, const uint8_t* rgba, int 
         );
         if (!sendJson(msg)) return;
         layerCreated_ = true;
+        layerW_ = w;
+        layerH_ = h;
         lastVisible_ = false;
         lastYield_ = yieldToPopups;
         needFullUpload_ = true;
@@ -276,6 +334,7 @@ void ClusterRenderClient::updateHudLayer(bool visible, const uint8_t* rgba, int 
         }
         return;
     }
+    if (!rgba) return;
 
     // Upload pixels BEFORE setting visible=1 so no stale frame ever flashes on the windshield!
     size_t totalBytes = (size_t)w * h * 4;
@@ -284,9 +343,12 @@ void ClusterRenderClient::updateHudLayer(bool visible, const uint8_t* rgba, int 
         prevCanvas_.assign(rgba, rgba + totalBytes);
         needFullUpload_ = false;
     } else {
-        // Compute tight dirty bounding rectangle against `prevCanvas_` (only rows 90..390 inside optical HUD window can ever contain pixels)
-        int yScan0 = std::max(0, std::min(h - 1, 80));
-        int yScan1 = std::min(h - 1, 410);
+        // Compute tight dirty bounding rectangle against `prevCanvas_`:
+        //   - Standard 800x480 iDrive 7 HUD: optical window is strictly inside `y = 80..410`
+        //   - Compact HUDs (`480x240` F40/F44 combiner, `353x203` iDrive 8): whole canvas is visible (`y = 0..h-1`)!
+        const bool isStandard800x480 = (w == 800 && h == 480);
+        int yScan0 = isStandard800x480 ? 80 : 0;
+        int yScan1 = isStandard800x480 ? 410 : (h - 1);
         int minX = w, maxX = -1, minY = h, maxY = -1;
         for (int y = yScan0; y <= yScan1; ++y) {
             const uint32_t* pNew = reinterpret_cast<const uint32_t*>(rgba + (size_t)y * w * 4);

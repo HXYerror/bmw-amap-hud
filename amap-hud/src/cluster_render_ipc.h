@@ -21,13 +21,20 @@ public:
     // Poll socket events / reconnect if needed (non-blocking).
     void tick(int64_t nowMs);
 
-    // Push 800x480 RGBA8 HUD canvas (`visible=false` hides layer immediately so slot 0x323 is released).
+    // Push RGBA8 HUD canvas (`visible=false` hides layer immediately so the HUD slot is released).
     // Automatically computes minimal dirty bounding rect against the last sent frame!
-    void updateHudLayer(bool visible, const uint8_t* rgba800x480, int w, int h, bool yieldToPopups = true);
+    void updateHudLayer(bool visible, const uint8_t* rgba, int w, int h, bool yieldToPopups = true);
 
     bool isConnected() const { return fd_ >= 0 && ready_; }
+    const std::string& backend() const { return backend_; }
+    int hudWidth() const { return hudW_; }
+    int hudHeight() const { return hudH_; }
     const std::string& hudTargetState() const { return hudTargetState_; }
     const std::string& layerState() const { return layerState_; }
+
+    // Parse `hud:<W>x<H>` from cluster-render's `hello` `targets` string (e.g. `map:1088x480,panel:1920x720,hud:800x480`,
+    // F-Series HUD `hud:480x240`, or iDrive 8 `map:874x749,hud:353x203,...`). Returns false if `hud` is absent or invalid.
+    static bool parseHudTargetSize(const std::string& targets, int& outW, int& outH);
 
     void closeSocket();
 
@@ -49,6 +56,11 @@ private:
     bool lastVisible_ = false;
     bool lastYield_ = true;
     bool needFullUpload_ = true;
+    int layerW_ = 0;
+    int layerH_ = 0;
+    int hudW_ = 800;
+    int hudH_ = 480;
+    std::string backend_ = "id7";
     uint64_t frameSeq_ = 1;
     int64_t lastConnectAttemptMs_ = 0;
 

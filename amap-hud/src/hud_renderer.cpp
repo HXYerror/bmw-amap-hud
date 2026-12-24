@@ -529,31 +529,36 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             }
         }
         if (cardDarkInk && bgLum < 165) bgLum = 225;
-        if (cardDarkInk) {
+        if (cardDarkInk || isSplitNav) {
             colBgLum.resize((size_t)(x1 - x0 + 1), bgLum);
-            int topRefY = std::min(scanMaxY, navTopY + 18);
+            int topRefY = std::min(scanMaxY, navTopY + 14);
             int botRefY = std::clamp(scanMaxY - 4, topRefY, h - 2);
             for (int x = x0; x <= x1; ++x) {
                 const uint8_t* pt = &rgba[((size_t)topRefY * w + x) * 4];
                 const uint8_t* pb = &rgba[((size_t)botRefY * w + x) * 4];
                 int lt = (pt[0] * 77 + pt[1] * 150 + pt[2] * 29) >> 8;
                 int lb = (pb[0] * 77 + pb[1] * 150 + pb[2] * 29) >> 8;
-                int localBg = std::max(lt, lb);
-                colBgLum[(size_t)(x - x0)] = std::clamp(localBg, 175, 250);
+                if (cardDarkInk) {
+                    int localBg = std::max(lt, lb);
+                    colBgLum[(size_t)(x - x0)] = std::clamp(localBg, 165, 250);
+                } else {
+                    int localBg = std::min(lt, lb);
+                    colBgLum[(size_t)(x - x0)] = std::clamp(localBg, 8, 92);
+                }
             }
         }
     }
 
     const bool isNightCard = !cardDarkInk && ((rawPerception && rawPerception->theme == MapTheme::Night) || (bgLum <= 21));
-    const int mainDeltaMin = cardDarkInk ? 52 : (isNightCard ? 20 : 24);
-    const int secDeltaMin  = cardDarkInk ? 32 : (isNightCard ? 16 : 18);
+    const int mainDeltaMin = cardDarkInk ? 52 : (isSplitNav ? 34 : (isNightCard ? 20 : 24));
+    const int secDeltaMin  = cardDarkInk ? 32 : (isSplitNav ? 24 : (isNightCard ? 16 : 18));
     auto isHeaderInkAt = [&](int x, const uint8_t* p, int& outLumDelta, bool& outIsGreenBadge, bool& outIsSecondaryBranch) -> bool {
         int lum = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
         int refBg = (!colBgLum.empty() && x >= x0 && x <= x1) ? colBgLum[(size_t)(x - x0)] : bgLum;
         outLumDelta = cardDarkInk ? (refBg - lum) : (lum - refBg);
         outIsGreenBadge = (p[1] >= 88 && (int)p[1] - (int)p[0] >= 40 && (int)p[1] >= (int)p[2] - 18);
-        if (cardDarkInk && !outIsGreenBadge && lum >= 162) {
-            return false; // Frosted pearl-white background (`lum >= 162`) is NEVER dark text/arrow ink!
+        if (cardDarkInk && !outIsGreenBadge && lum >= 166) {
+            return false; // Frosted pearl-white / warm-champagne background (`lum >= 166`) is NEVER dark text/arrow ink!
         }
         int sat = std::max({p[0], p[1], p[2]}) - std::min({p[0], p[1], p[2]});
         outIsSecondaryBranch = (!outIsGreenBadge && outLumDelta >= secDeltaMin &&
@@ -588,9 +593,17 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     int minY = 0;
     int maxY = 0;
     if (isSplitNav) {
-        // Real CarPlay split-screen navigation glyphs sit at `y = 67..207` (1-line) or `y = 52..246` (2-line),
-        // while synthetic/compact cards may start around `y = 32..60`. Anchor `minY` cleanly so top whitespace is tight and constant!
-        minY = (fgMinY >= navTopY + 34) ? (navTopY + 40) : std::max(y0, navTopY + 8);
+        // Real CarPlay split-screen navigation glyphs sit at:
+        //   - `y = 67..207` (1-line with lane tray) or `y = 52..246` (2-line with lane tray) -> `minY = navTopY + 40`
+        //   - `y = 112..252` (single-compartment vertically centered card with NO lane tray, e.g. `12米 请行驶到出入口` / `567米 进入 创苑路`) -> `minY = fgMinY - 12`
+        //   - `y = 32..60` (synthetic/compact test cards) -> `minY = navTopY + 8`
+        if (fgMinY >= navTopY + 82) {
+            minY = std::max(y0, fgMinY - 12);
+        } else if (fgMinY >= navTopY + 34) {
+            minY = navTopY + 40;
+        } else {
+            minY = std::max(y0, navTopY + 8);
+        }
         bool isTwoLineSplit = (fgMaxY - minY >= 164);
         int fixedH = isTwoLineSplit ? 198 : 162;
         maxY = std::min(scanMaxY, minY + fixedH - 1);
@@ -650,13 +663,109 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     return out;
 }
 
-void HudCanvasRenderer::renderHud800x480(
+namespace {
+
+// Area-integrated + premultiplied-alpha HUD optical window downsampler:
+// Maps our canonical G-series optical HUD viewport (`x = 156..620` [464 px], `y = 104..372` [268 px])
+// proportionally into any non-800x480 hardware HUD target (`480x240` F40/F44 combiner HUD, `353x203` iDrive 8 HUD, etc.)
+// with zero alpha-halo bleed and crisp vector stroke preservation!
+void downsampleCanonicalHudViewport(
+    const uint8_t* src800x480,
+    int dstW,
+    int dstH,
+    int userOffsetX,
+    int userOffsetY,
+    std::vector<uint8_t>& outDstRgba
+) {
+    constexpr int kSrcW = 800;
+    constexpr int kSrcH = 480;
+    constexpr float kOptX0 = 156.0f;
+    constexpr float kOptY0 = 104.0f;
+    constexpr float kOptW  = 464.0f; // 156..620
+    constexpr float kOptH  = 268.0f; // 104..372
+
+    outDstRgba.assign((size_t)dstW * dstH * 4, 0);
+    if (dstW <= 0 || dstH <= 0) return;
+
+    const float padX = std::max(4.0f, std::round(dstW * 0.018f));
+    const float padY = std::max(3.0f, std::round(dstH * 0.020f));
+    const float availW = std::max(16.0f, dstW - 2.0f * padX);
+    const float availH = std::max(16.0f, dstH - 2.0f * padY);
+    const float scale = std::min(availW / kOptW, availH / kOptH);
+
+    const float fittedW = kOptW * scale;
+    const float fittedH = kOptH * scale;
+    // Scale user menu offset proportionally so 1 click (`8px` on 800x480) moves ~6px on 480x240 and ~4px on 353x203
+    const float scaledOx = std::round(userOffsetX * scale);
+    const float scaledOy = std::round(userOffsetY * scale);
+    const float dstX0 = std::round((dstW - fittedW) * 0.5f + scaledOx);
+    const float dstY0 = std::round((dstH - fittedH) * 0.5f + scaledOy);
+
+    const int ix0 = std::max(0, (int)std::floor(dstX0));
+    const int iy0 = std::max(0, (int)std::floor(dstY0));
+    const int ix1 = std::min(dstW - 1, (int)std::ceil(dstX0 + fittedW));
+    const int iy1 = std::min(dstH - 1, (int)std::ceil(dstY0 + fittedH));
+    const float invScale = 1.0f / scale;
+
+    for (int dy = iy0; dy <= iy1; ++dy) {
+        float syCenter = kOptY0 + ((dy + 0.5f) - dstY0) * invScale;
+        float syMin = syCenter - 0.5f * invScale;
+        float syMax = syCenter + 0.5f * invScale;
+        int sY0 = std::clamp((int)std::floor(syMin), 0, kSrcH - 1);
+        int sY1 = std::clamp((int)std::ceil(syMax) - 1, 0, kSrcH - 1);
+        if (sY1 < sY0) sY1 = sY0;
+
+        for (int dx = ix0; dx <= ix1; ++dx) {
+            float sxCenter = kOptX0 + ((dx + 0.5f) - dstX0) * invScale;
+            float sxMin = sxCenter - 0.5f * invScale;
+            float sxMax = sxCenter + 0.5f * invScale;
+            if (sxMax < 0.0f || sxMin >= kSrcW || syMax < 0.0f || syMin >= kSrcH) continue;
+            int sX0 = std::clamp((int)std::floor(sxMin), 0, kSrcW - 1);
+            int sX1 = std::clamp((int)std::ceil(sxMax) - 1, 0, kSrcW - 1);
+            if (sX1 < sX0) sX1 = sX0;
+
+            float sumPremulR = 0.0f, sumPremulG = 0.0f, sumPremulB = 0.0f;
+            float sumA = 0.0f, sumW = 0.0f;
+            for (int sy = sY0; sy <= sY1; ++sy) {
+                float wy = std::min(sy + 1.0f, syMax) - std::max((float)sy, syMin);
+                if (wy <= 0.0f) wy = 1.0f;
+                const uint8_t* sRow = src800x480 + (size_t)sy * kSrcW * 4;
+                for (int sx = sX0; sx <= sX1; ++sx) {
+                    float wx = std::min(sx + 1.0f, sxMax) - std::max((float)sx, sxMin);
+                    if (wx <= 0.0f) wx = 1.0f;
+                    float wgt = wx * wy;
+                    const uint8_t* p = sRow + (size_t)sx * 4;
+                    float a = p[3] * (1.0f / 255.0f);
+                    sumW += wgt;
+                    sumA += a * wgt;
+                    sumPremulR += p[0] * a * wgt;
+                    sumPremulG += p[1] * a * wgt;
+                    sumPremulB += p[2] * a * wgt;
+                }
+            }
+            if (sumW <= 1e-5f || sumA <= 1e-4f) continue;
+            float outA = sumA / sumW;
+            int a8 = std::clamp((int)std::round(outA * 255.0f), 0, 255);
+            if (a8 < 8) continue;
+            // Mild contrast boost on subpixel strokes (`< 1.0` scale) so thin 7-seg & G-ring lines stay vivid on small HUDs
+            int boostedA8 = (scale < 0.92f) ? std::clamp((int)std::round(std::pow(outA, 0.86f) * 255.0f), 0, 255) : a8;
+            uint8_t* dst = &outDstRgba[((size_t)dy * dstW + dx) * 4];
+            dst[0] = (uint8_t)std::clamp((int)std::round(sumPremulR / sumA), 0, 255);
+            dst[1] = (uint8_t)std::clamp((int)std::round(sumPremulG / sumA), 0, 255);
+            dst[2] = (uint8_t)std::clamp((int)std::round(sumPremulB / sumA), 0, 255);
+            dst[3] = (uint8_t)boostedA8;
+        }
+    }
+}
+
+void renderCanonical800x480(
     const HudDisplayState& state,
     const TurnGuidanceData& turnData,
     const HudLayoutConfig& cfg,
+    bool compactBottomLeftZoneC,
     std::vector<uint8_t>& outRgba800x480
 ) {
-    Surface s(cfg.canvasW, cfg.canvasH, outRgba800x480);
+    Surface s(800, 480, outRgba800x480);
     bool hasPowertrain = cfg.showTachAndGear && (state.gearText[0] != '\0' || state.engineRpm >= 0);
     bool hasPedals = cfg.showPedals && (state.throttlePct >= 0 || state.autoHoldActive);
     if (!state.visible && !hasPowertrain && !hasPedals && !(cfg.showTemps && (state.oilTempC > -100 || state.coolantTempC > -100))) return;
@@ -882,8 +991,11 @@ void HudCanvasRenderer::renderHud800x480(
     const bool showSpeedOverCap = (state.visible && state.speedBallOverspeed);
     if (hasPowertrain || hasPedals || showSpeedOverCap) {
         bool speedYieldedLeft = (cfg.showTurnAndLanes && state.mode == SceneMode::AmapNavigating && turnData.active);
-        int baseX = (speedYieldedLeft ? 168 : 320) + ox;
-        int baseY = 256 + oy;
+        // On compact HUDs (`480x240` F40/F44 combiner or `353x203` iDrive 8 where BMW's native speed bar sits BELOW the 353x203 canvas!),
+        // anchor Zone C cleanly in the bottom-left (`x = 168, y = 328` when cruising or `294` when navigating) so the entire
+        // `464x268` viewport stays balanced with zero empty hole underneath!
+        int baseX = ((speedYieldedLeft || compactBottomLeftZoneC) ? 168 : 320) + ox;
+        int baseY = (compactBottomLeftZoneC ? (speedYieldedLeft ? 286 : 326) : 256) + oy;
         int tachW = hasPowertrain ? 156 : 0;
         int pedalW = hasPedals ? 40 : 0;
         int stripW = tachW + (hasPowertrain && hasPedals ? 6 : 0) + pedalW;
@@ -1131,6 +1243,38 @@ void HudCanvasRenderer::renderHud800x480(
 
         // Note: Do NOT project noisy 2D/3D junction map thumbnails onto the optical HUD (`ZONE B` strictly renders clean Turn Header + Lane Arrows ONLY!).
     }
+}
+
+} // namespace
+
+void HudCanvasRenderer::renderHud800x480(
+    const HudDisplayState& state,
+    const TurnGuidanceData& turnData,
+    const HudLayoutConfig& cfg,
+    std::vector<uint8_t>& outRgba
+) {
+    const int targetW = (cfg.canvasW > 0) ? cfg.canvasW : 800;
+    const int targetH = (cfg.canvasH > 0) ? cfg.canvasH : 480;
+
+    // 1) Exact Zero-Change Fast Path for Standard 800x480 iDrive 7 Windshield HUD (`slot 0x323`):
+    //    Bit-for-bit identical coordinates, stroke thicknesses, and pixels on G20/G22/G30/G38/G05/G80!
+    if (targetW == 800 && targetH == 480) {
+        renderCanonical800x480(state, turnData, cfg, false, outRgba);
+        return;
+    }
+
+    // 2) Adaptive Hardware Viewport Path (`480x240` F40/F44 Combiner HUD, `353x203` iDrive 8 HUD, or custom `hud_size`):
+    //    Render canonical layout at `offset = (0, 0)` (with bottom-left compact Zone C on ID8 / combiner HUDs where
+    //    the whole target rect is visible), then premultiplied box-filter downsample `[156..620, 104..372]` into `targetW x targetH`!
+    HudLayoutConfig canonCfg = cfg;
+    canonCfg.canvasW = 800;
+    canonCfg.canvasH = 480;
+    canonCfg.offsetX = 0;
+    canonCfg.offsetY = 0;
+    const bool compactBottomLeft = cfg.isIdrive8 || (targetH <= 260);
+    std::vector<uint8_t> canonical800;
+    renderCanonical800x480(state, turnData, canonCfg, compactBottomLeft, canonical800);
+    downsampleCanonicalHudViewport(canonical800.data(), targetW, targetH, cfg.offsetX, cfg.offsetY, outRgba);
 }
 
 } // namespace amap_hud

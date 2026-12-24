@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
 Builds the installable `mgu-store` catalog repository (`dist/mgu-repo/xu-amap-tools/`)
-containing BOTH:
-  A) `xu-amap-hud@0.2.0.tgz` + `xu_amap_hud@0.2.0.tgz` (High-speed CarPlay Amap HUD Enhancer:
-     Traffic Light Countdowns, Speed-Limit Camera Alerts ONLY, and Turn + Multi-Lane Card)
-  B) `xu-screen-capture@0.1.1.tgz` + `xu_screen_capture@0.1.1.tgz` (Optional 1fps USB Collector)
+containing the unified single-plugin Amap CarPlay HUD Enhancer:
+  - `xu-amap-hud@0.8.3.tgz` (C++17 HUD engine with built-in optional async USB screenshot switch, default OFF)
+  - `xu_amap_hud@0.8.3.tgz` (iDrive 7 HMI settings & SOME/IP telemetry bridge)
 """
 
 from __future__ import annotations
@@ -21,11 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACK_MTIME = 1792281600
 
-CAPTURE_VERSION = "0.1.4"
-CAPTURE_TOOL_ID = "xu-screen-capture"
-CAPTURE_APP_ID  = "xu_screen_capture"
-
-HUD_VERSION = "0.8.1"
+HUD_VERSION = "0.8.3"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 
@@ -53,34 +48,6 @@ def encode_png(size: int, rows: list[bytes]) -> bytes:
     ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
     idat = zlib.compress(raw, 9)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
-
-
-def make_camera_icon_png(size: int = 140) -> bytes:
-    rows = []
-    cx = cy = (size - 1) / 2.0
-    for y in range(size):
-        row = bytearray([0])
-        for x in range(size):
-            dx = max(abs(x - cx) - (size * 0.32), 0.0)
-            dy = max(abs(y - cy) - (size * 0.32), 0.0)
-            corner_dist = (dx * dx + dy * dy) ** 0.5
-            corner_r = size * 0.14
-            if corner_dist > corner_r + 1.0:
-                row.extend((0, 0, 0, 0))
-                continue
-            alpha = 255 if corner_dist <= corner_r else int(255 * (corner_r + 1.0 - corner_dist))
-            r, g, b = 22, 30, 42
-            dist_c = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
-            if size * 0.20 <= dist_c <= size * 0.255:
-                r, g, b = 59, 130, 246
-            elif dist_c < size * 0.14:
-                r, g, b = 96, 165, 250
-            rec_d = ((x - size * 0.73) ** 2 + (y - size * 0.27) ** 2) ** 0.5
-            if rec_d <= size * 0.075:
-                r, g, b = 53, 194, 129
-            row.extend((r, g, b, alpha))
-        rows.append(bytes(row))
-    return encode_png(size, rows)
 
 
 def make_hud_icon_png(size: int = 140) -> bytes:
@@ -299,7 +266,7 @@ def build_hud_tool_package(out_dir: Path) -> dict:
         "enable": [{"unit": "xu-amap-hud.service", "target": "multi-user.target"}],
         "recmgr": ["xu-amap-hud"],
         "restart": ["xu-amap-hud.service"],
-        "mguHmi": ["ID7"],
+        "mguHmi": ["ID7", "ID8"],
     }
     comp_bytes = (json.dumps(component, indent=2) + "\n").encode("utf-8")
 
@@ -328,7 +295,7 @@ def build_hud_tool_package(out_dir: Path) -> dict:
             "mgu-deploy": "0.8.0",
             "cluster-render": "0.9.0",
         },
-        "mguHmi": ["ID7"],
+        "mguHmi": ["ID7", "ID8"],
         "optional": True,
         "uninstallable": True,
         "texts": {
@@ -535,75 +502,14 @@ def build_oap_app_package(
     }
 
 
-def build_capture_tool_package(out_dir: Path) -> dict:
-    daemon_bytes = (ROOT / "xu-screen-capture" / "files" / "capture_daemon.py").read_bytes()
-    unit_bytes = (ROOT / "xu-screen-capture" / "units" / "xu-screen-capture.service").read_bytes()
-
-    component = {
-        "id": CAPTURE_TOOL_ID,
-        "kind": "tool",
-        "version": CAPTURE_VERSION,
-        "title": "Screen & Perf USB Collector (Service)",
-        "description": "Background 1fps screen & CPU/RAM telemetry collector to USB stick with resource protection",
-        "files": [
-            {
-                "path": "capture_daemon.py",
-                "mode": "0755",
-                "sha256": sha256_bytes(daemon_bytes),
-            }
-        ],
-        "units": [{"name": "xu-screen-capture.service"}],
-        "enable": [{"unit": "xu-screen-capture.service", "target": "multi-user.target"}],
-        "recmgr": ["xu-screen-capture"],
-        "restart": ["xu-screen-capture.service"],
-        "mguHmi": ["ID7"],
-    }
-    comp_bytes = (json.dumps(component, indent=2) + "\n").encode("utf-8")
-
-    tgz_name = f"{CAPTURE_TOOL_ID}@{CAPTURE_VERSION}.tgz"
-    size, digest = write_deterministic_tgz(
-        out_dir / tgz_name,
-        [
-            ("component.json", comp_bytes, 0o644),
-            ("files/capture_daemon.py", daemon_bytes, 0o755),
-            ("units/xu-screen-capture.service", unit_bytes, 0o644),
-        ],
-    )
-    return {
-        "id": CAPTURE_TOOL_ID,
-        "kind": "tool",
-        "title": "Screen Capture Service",
-        "description": "Persistent 1fps screen & CPU/memory telemetry collector to USB stick",
-        "version": CAPTURE_VERSION,
-        "artifact": {
-            "name": tgz_name,
-            "size": size,
-            "sha256": digest,
-            "url": tgz_name,
-        },
-        "requires": {
-            "mgu-deploy": "0.8.0",
-            "mgu-python": "1.0.0",
-        },
-        "mguHmi": ["ID7"],
-        "optional": True,
-        "uninstallable": True,
-        "texts": {
-            "zh-CN": {
-                "title": "自动截屏与性能采集 (后台服务)",
-                "description": "开机待命，插入U盘自动每秒截屏并将CPU/内存指标直接写入U盘。",
-            }
-        },
-        "highest": CAPTURE_VERSION,
-    }
-
-
 def main() -> None:
     repo_out = ROOT / "dist" / "mgu-repo" / "xu-amap-tools"
     repo_out.mkdir(parents=True, exist_ok=True)
+    for stale in repo_out.iterdir():
+        if stale.is_file():
+            stale.unlink()
 
     hud_icon = make_hud_icon_png(140)
-    cam_icon = make_camera_icon_png(140)
 
     hud_tool = build_hud_tool_package(repo_out)
     hud_app = build_oap_app_package(
@@ -622,43 +528,23 @@ def main() -> None:
         sid_key="SID_XAH_TITLE",
         zh_title="高德抬头显示增强",
         en_title="Amap HUD Enhancer",
-        zh_desc="在宝马原厂前挡 HUD 上实时投射高德红绿灯读秒、限速拍照预警、测速超速(>+10%)红光呼吸闪烁、超速(>+20%)车内氛围灯变红与转向多车道引导卡片（原生车速联动，纯内存零延迟）。",
-        en_desc="Real-time CarPlay Amap traffic light countdowns, speed-limit camera alerts (>+10% HUD flash, >+20% red ambient strip), and multi-lane turn card on BMW HUD.",
+        zh_desc="在宝马原厂前挡 HUD 上实时投射高德红绿灯读秒、限速拍照预警、全昼夜分屏/全屏转向多车道引导卡片与原车转速/档位/油温/G值遥测（单引擎零磁盘写入，内置可选U盘截屏开关默认关闭）。",
+        en_desc="Real-time CarPlay Amap traffic light countdowns, speed-limit camera alerts, full/split-screen multi-lane turn card, and BMW telemetry on HUD.",
         app_dir=ROOT / "xu_amap_hud",
         icon_png=hud_icon,
         extra_requires={"cluster-render": "0.9.0"},
         autostart=True,
     )
 
-    cap_tool = build_capture_tool_package(repo_out)
-    cap_app = build_oap_app_package(
-        out_dir=repo_out,
-        app_id=CAPTURE_APP_ID,
-        version=CAPTURE_VERSION,
-        tool_id=CAPTURE_TOOL_ID,
-        tool_version=CAPTURE_VERSION,
-        logging_id="XSCP",
-        uuids=(
-            "7c9418a2-63d1-4a92-9f28-8e40b1510001",
-            "7c9418a2-63d1-4a92-9f28-8e40b1510002",
-            "7c9418a2-63d1-4a92-9f28-8e40b1510003",
-            "7c9418a2-63d1-4a92-9f28-8e40b1510004",
-        ),
-        sid_key="SID_XSC_TITLE",
-        zh_title="U盘自动截屏",
-        en_title="USB Screen Capture",
-        zh_desc="插上U盘自动每秒截屏并将CPU/内存性能指标写入U盘，在中控屏直接开关和查看实时状态。",
-        en_desc="Control panel for USB 1fps Screen & Telemetry Collector.",
-        app_dir=ROOT / "xu_screen_capture",
-        icon_png=cam_icon,
-        extra_requires={"mgu-python": "1.0.0"},
-    )
-
     catalog = {
         "schema": 2,
-        "components": [hud_tool, hud_app, cap_tool, cap_app],
+        "components": [hud_tool, hud_app],
     }
     (repo_out / "catalog.json").write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (repo_out / "mgu-copy.json").write_text(
+        json.dumps({"copyOf": "github:HXYerror/bmw-amap-hud"}, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
     print(f"Built mgu-store USB repository in: {repo_out}")
     for f in sorted(repo_out.iterdir()):
         print(f"  - {f.name} ({f.stat().st_size} bytes)")

@@ -145,9 +145,10 @@ struct FramePerception {
     int navCardLeftX = 0;                  // Exact left X of active turn card (`160` on 10.25", `~132` on 12.3", `~1324`/`1202` on split-screen)
     int navCardRightX = 0;                 // Exact right X of active turn card (`804` on 10.25", `~674` on 12.3", `~1902` on split-screen)
     bool navCardDarkInk = false;           // True when turn card uses bright/light daytime background with dark glyphs
+    bool isSplitScreenLayout = false;      // Stage 0 Router: True whenever CarPlay Split-Screen Dashboard layout (3-tile T-junction) is active!
     bool isSplitScreenNav = false;         // True when CarPlay split-screen dashboard has an active right-upper navigation turn card
     bool isCompact123Layout = false;       // True when 12.3" (6GT/5er/G08/X5) CarPlay DPI layout is detected (narrower left dock & card)
-    int splitMapMaxX = 0;                  // In split-screen mode, right edge of left map pane (`~1308` on 12.3", `~1188` on 10.25")
+    int splitMapMaxX = 0;                  // In split-screen mode, right edge of left map pane (`~1308` on 12.3", `~1185` on 10.25")
     LaneBarResult laneBar;
     JunctionDetailResult junctionDetail;
     double elapsedMicros = 0.0;
@@ -166,6 +167,21 @@ public:
     // Detect right-hand CarPlay dock (`x >= 1764` on canonical 1920x720) and translate Amap UI slots into canonical left-dock layout.
     static bool detectRightHandCarPlayDock(const uint8_t* rgba1920);
     static void remapRightDockToCanonical(const uint8_t* srcRgba1920, std::vector<uint8_t>& outRgba1920);
+
+    // Stage 0 Router: Distinguish CarPlay Split-Screen Dashboard vs Fullscreen BEFORE any scene/card/map detection!
+    // Populates exact 3-tile split coordinates (`mapX0..mapX1`, `topCardX0..topCardX1, y=18..354`, discarding bottom-right lyrics `y>=367`)
+    // when true; returns false with ZERO side effects on Fullscreen frames!
+    struct SplitDashboardTiles {
+        bool isCompact123 = false;
+        int mapX0 = 156;
+        int mapX1 = 1185;
+        int topCardX0 = 1200;
+        int topCardX1 = 1902;
+        int topCardY0 = 18;
+        int topCardY1 = 354;
+        int musicDiscardMinY = 362;
+    };
+    static bool detectCarPlaySplitDashboardLayout(const uint8_t* rgba1920, SplitDashboardTiles& outTiles);
 
     // Analyze a 4-byte-per-pixel RGBA frame of ANY supported resolution (stride = width * 4).
     // Native `1920x720` runs zero-copy with 0% change; other resolutions auto-normalize to `1920x720`.

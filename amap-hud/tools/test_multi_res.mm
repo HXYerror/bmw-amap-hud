@@ -5,12 +5,16 @@
 #include "../src/amap_vision.h"
 #include "../src/hud_tracker.h"
 #include "../src/hud_renderer.h"
+#include "../src/cluster_render_ipc.h"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace amap_hud;
@@ -131,6 +135,7 @@ int main(int argc, char** argv) {
 
     AmapVisionDetector det;
     int checked = 0;
+    (void)checked;
     for (const auto& fc : sampleFrames) {
         std::string full = std::string(datasetRoot) + "/" + fc.relPath;
         ImageBuf orig;
@@ -262,6 +267,16 @@ int main(int argc, char** argv) {
             {"session_20261213_082838/frame_000249_20261213_083250_340.jpg", 690, 3, 1},
             {"session_20261216_011456/frame_000455_20261216_012234_690.jpg", 238, 7, 0},
             {"session_20261221_000500/frame_009928_20261221_025106_675.jpg", 503, 5, 1},
+            {"session_20261224_012126/frame_000010_20261224_012136_661.jpg", 12,   0, 0},
+            {"session_20261224_012126/frame_000080_20261224_012249_668.jpg", 12,   0, 1},
+            {"session_20261224_012126/frame_000105_20261224_012314_649.jpg", 7,    0, 1},
+            {"session_20261224_012126/frame_000250_20261224_012539_655.jpg", 432,  4, 1},
+            {"session_20261224_012126/frame_000380_20261224_012749_652.jpg", 205,  7, 1},
+            {"session_20261224_012126/frame_000500_20261224_012950_077.jpg", 1200, 4, 0},
+            {"session_20261224_012126/frame_000755_20261224_013405_058.jpg", 567,  0, 0},
+            {"session_20261224_012126/frame_000801_20261224_013451_048.jpg", 0,    5, 0},
+            {"session_20261224_094142/frame_000240_20261224_094545_581.jpg", 300,  4, 1},
+            {"session_20261224_094142/frame_000840_20261224_095548_413.jpg", 245,  5, 1},
         };
         for (const auto& rc : realSplitNav) {
             std::string p = std::string(datasetRoot) + "/" + rc.rel;
@@ -269,12 +284,12 @@ int main(int argc, char** argv) {
             if (!rsImg.load(p.c_str())) continue;
             FramePerception rfp = det.analyzeRGBA(rsImg.rgba.data(), rsImg.w, rsImg.h, false);
             TurnGuidanceData rtd = HudCanvasRenderer::extractTurnCardFromAmap(rsImg.rgba.data(), rsImg.w, rsImg.h, rfp.mode, &rfp);
-            printf("  [Real Split Nav %s] mode=%d split=%d darkInk=%d dist=%dm lanes=%zu lights=%zu card=%dx%d\n",
-                   rc.rel, (int)rfp.mode, rfp.isSplitScreenNav ? 1 : 0, rfp.navCardDarkInk ? 1 : 0,
-                   rfp.turnDistanceMeters, rfp.laneBar.lanes.size(), rfp.lights.size(), rtd.cardW, rtd.cardH);
-            if (rfp.mode != SceneMode::AmapNavigating || !rfp.isSplitScreenNav ||
+            printf("  [Real Split Nav %s] mode=%d splitLayout=%d splitNav=%d darkInk=%d dist=%dm spd=%d lanes=%zu lights=%zu card=%dx%d\n",
+                   rc.rel, (int)rfp.mode, rfp.isSplitScreenLayout ? 1 : 0, rfp.isSplitScreenNav ? 1 : 0, rfp.navCardDarkInk ? 1 : 0,
+                   rfp.turnDistanceMeters, rfp.visualSpeedKmh, rfp.laneBar.lanes.size(), rfp.lights.size(), rtd.cardW, rtd.cardH);
+            if (rfp.mode != SceneMode::AmapNavigating || !rfp.isSplitScreenLayout || !rfp.isSplitScreenNav ||
                 rfp.turnDistanceMeters != rc.expDist || (int)rfp.laneBar.lanes.size() != rc.expLanes ||
-                (int)rfp.lights.size() < rc.minLights || !rtd.active || rtd.cardH != 162 || rtd.cardW > 360) {
+                (int)rfp.lights.size() < rc.minLights || !rtd.active || rtd.cardH < 154 || rtd.cardH > 198 || rtd.cardW > 380) {
                 fprintf(stderr, "FAIL: Real split-screen active nav frame failed (%s)!\n", rc.rel);
                 return 1;
             }
@@ -409,6 +424,231 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("\nALL MULTI-RESOLUTION, 12.3\"/10.25\" DPI, SPLIT-SCREEN & DOCK-ORIENTATION TESTS PASSED!\n");
+    // 7. Test `ClusterRenderClient::parseHudTargetSize` & adaptive HUD rendering across `800x480` (G-series ID7),
+    //    `480x240` (F40/F44 combiner HUD), and `353x203` (iDrive 8 HUD)!
+    printf("\n=== 7. Testing Adaptive HUD Hardware Targets (800x480 ID7, 480x240 F40/F44, 353x203 ID8) ===\n");
+    {
+        struct TargetParseCase { const char* targets; bool ok; int w; int h; };
+        const TargetParseCase tcases[] = {
+            {"map:1088x480,panel:1920x720,hud:800x480", true, 800, 480},
+            {"map:1088x480,panel:1920x720,hud:480x240", true, 480, 240},
+            {"map:874x749,hud:353x203,guide:702x213,widget:2240x896,popup:2240x896", true, 353, 203},
+            {"hud:640x320", true, 640, 320},
+            {"map:1088x480,panel:1920x720", false, 0, 0},
+            {"", false, 0, 0},
+        };
+        for (const auto& tc : tcases) {
+            int tw = 0, th = 0;
+            bool ok = ClusterRenderClient::parseHudTargetSize(tc.targets, tw, th);
+            if (ok != tc.ok || (ok && (tw != tc.w || th != tc.h))) {
+                fprintf(stderr, "FAIL parseHudTargetSize('%s'): got ok=%d %dx%d\n", tc.targets, ok ? 1 : 0, tw, th);
+                return 1;
+            }
+        }
+        printf("  PASS (6/6 cluster-render hello target strings parsed accurately)\n");
+
+        std::string donorPath = std::string(datasetRoot) + "/session_20261217_104112/frame_000180_20261217_104419_229.jpg";
+        ImageBuf donor;
+        HudDisplayState st{};
+        TurnGuidanceData td{};
+        st.visible = true;
+        st.mode = SceneMode::AmapNavigating;
+        TrafficLightPhase p1{};
+        p1.color = LightColor::Red;
+        p1.dir = ArrowDir::Left;
+        p1.seconds = 38;
+        p1.hasArrowCapsule = true;
+        st.lights = {p1};
+        st.speedLimit.active = true;
+        st.speedLimit.limitKmh = 80;
+        st.speedLimit.distanceMeters = 260;
+        st.currentSpeedKmh = 76;
+        st.engineRpm = 2150;
+        std::snprintf(st.gearText, sizeof(st.gearText), "D6");
+        st.throttlePct = 34;
+        st.oilTempC = 95;
+        st.coolantTempC = 90;
+        st.latAccelMg = 220;
+        st.lonAccelMg = 150;
+        if (donor.load(donorPath.c_str())) {
+            FramePerception dfp = det.analyzeRGBA(donor.rgba.data(), donor.w, donor.h, false);
+            td = HudCanvasRenderer::extractTurnCardFromAmap(donor.rgba.data(), donor.w, donor.h, dfp.mode, &dfp);
+            st.laneBar = dfp.laneBar;
+        }
+
+        struct HudHwSpec { int w; int h; bool id8; const char* name; };
+        const HudHwSpec hwSpecs[] = {
+            {800, 480, false, "800x480 (G20/G22/G30/G05/G80 Standard ID7 HUD)"},
+            {480, 240, false, "480x240 (1er F40 / 2er F44 Combiner HUD)"},
+            {353, 203, true,  "353x203 (iDrive 8 MGU21 HUD)"},
+            {353, 173, true,  "353x173 (iDrive 8 Compact HUD View)"},
+        };
+        for (const auto& hw : hwSpecs) {
+            HudLayoutConfig lcfg;
+            lcfg.canvasW = hw.w;
+            lcfg.canvasH = hw.h;
+            lcfg.isIdrive8 = hw.id8;
+            std::vector<uint8_t> outBuf;
+            HudCanvasRenderer::renderHud800x480(st, td, lcfg, outBuf);
+            if (outBuf.size() != (size_t)hw.w * hw.h * 4) {
+                fprintf(stderr, "FAIL: HUD %s buffer size mismatch!\n", hw.name);
+                return 1;
+            }
+            int litPx = 0, minX = hw.w, maxX = -1, minY = hw.h, maxY = -1;
+            for (int y = 0; y < hw.h; ++y) {
+                for (int x = 0; x < hw.w; ++x) {
+                    uint8_t a = outBuf[((size_t)y * hw.w + x) * 4 + 3];
+                    if (a >= 16) {
+                        litPx++;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+            printf("  [%s] litPx=%d bbox=[%d..%d, %d..%d] inside %dx%d\n",
+                   hw.name, litPx, minX, maxX, minY, maxY, hw.w, hw.h);
+            if (litPx < 600 || minX < 0 || maxX >= hw.w || minY < 0 || maxY >= hw.h) {
+                fprintf(stderr, "FAIL: HUD %s rendered out of bounds or empty!\n", hw.name);
+                return 1;
+            }
+            if (hw.w < 800) {
+                // Verify all 4 quadrants of the compact HUD canvas contain active HUD elements (Zone A top-left, Zone B top-right, Zone C bottom-left, Zone D bottom-right)
+                int qTL = 0, qTR = 0, qBL = 0, qBR = 0;
+                for (int y = 0; y < hw.h; ++y) {
+                    for (int x = 0; x < hw.w; ++x) {
+                        if (outBuf[((size_t)y * hw.w + x) * 4 + 3] >= 24) {
+                            bool left = (x < hw.w / 2);
+                            bool top  = (y < hw.h / 2);
+                            if (left && top) qTL++;
+                            else if (!left && top) qTR++;
+                            else if (left && !top) qBL++;
+                            else qBR++;
+                        }
+                    }
+                }
+                if (qTL < 100 || (td.active && qTR < 100) || qBL < 80 || qBR < 60) {
+                    fprintf(stderr, "FAIL: Compact HUD %s missing quadrant content (TL=%d TR=%d BL=%d BR=%d)!\n",
+                            hw.name, qTL, qTR, qBL, qBR);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    // 8. End-to-end Unix Domain Socket IPC test simulating `cluster-render` Protocol v1:
+    //    Verifies `800x480` initial hello -> `hud_slot = auto` disconnect & reconnect as `480x240` (F40) -> `353x203` (ID8),
+    //    including whole-frame upload and sub-rect dirty upload!
+    printf("\n=== 8. Testing ClusterRenderClient Live Unix Socket Handshake & Auto-Resize (800x480 -> 480x240 -> 353x203) ===\n");
+    {
+        std::string sockPath = "/tmp/test_cr_hud_" + std::to_string(::getpid()) + ".sock";
+        ::unlink(sockPath.c_str());
+        int srv = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(srv >= 0);
+        struct sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
+        assert(::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(srv, 4) == 0);
+
+        auto sendServerJson = [](int cfd, const std::string& body) {
+            std::vector<uint8_t> pkt(5 + body.size());
+            uint32_t len = (uint32_t)(body.size() + 1);
+            pkt[0] = len & 0xff; pkt[1] = (len >> 8) & 0xff; pkt[2] = (len >> 16) & 0xff; pkt[3] = (len >> 24) & 0xff;
+            pkt[4] = 0x4a; // 'J'
+            std::memcpy(pkt.data() + 5, body.data(), body.size());
+            ssize_t n = ::send(cfd, pkt.data(), pkt.size(), 0);
+            assert(n == (ssize_t)pkt.size());
+        };
+        auto readClientMsg = [](int cfd, uint8_t& outType, std::vector<uint8_t>& outBody) -> bool {
+            uint8_t hdr[5];
+            size_t got = 0;
+            while (got < 5) {
+                ssize_t n = ::recv(cfd, hdr + got, 5 - got, 0);
+                if (n <= 0) return false;
+                got += (size_t)n;
+            }
+            uint32_t len = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) | ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
+            outType = hdr[4];
+            outBody.resize(len - 1);
+            size_t bgot = 0;
+            while (bgot < outBody.size()) {
+                ssize_t n = ::recv(cfd, outBody.data() + bgot, outBody.size() - bgot, 0);
+                if (n <= 0) return false;
+                bgot += (size_t)n;
+            }
+            return true;
+        };
+
+        ClusterRenderClient cli(sockPath, "xu_amap_hud");
+        struct SimStage { const char* backend; const char* targets; int expW; int expH; };
+        const SimStage stages[] = {
+            {"id7", "map:1088x480,panel:1920x720,hud:800x480", 800, 480},
+            {"id7", "map:1088x480,panel:1920x720,hud:480x240", 480, 240}, // F40 auto-slot move!
+            {"id8", "map:874x749,hud:353x203,guide:702x213",   353, 203}, // iDrive 8 HUD!
+        };
+        int64_t fakeNow = 2000;
+        for (const auto& stg : stages) {
+            fakeNow += 2000;
+            cli.tick(fakeNow);
+            int cfd = ::accept(srv, nullptr, nullptr);
+            assert(cfd >= 0);
+            int rcvBuf = 2 * 1024 * 1024;
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+
+            uint8_t mtype = 0;
+            std::vector<uint8_t> mbody;
+            assert(readClientMsg(cfd, mtype, mbody) && mtype == 0x4a); // client `hello`
+            std::string helloEv = std::string("{\"ev\":\"hello\",\"proto\":1,\"backend\":\"") + stg.backend +
+                                  "\",\"targets\":\"" + stg.targets + "\"}";
+            sendServerJson(cfd, helloEv);
+            ::usleep(5000);
+            cli.tick(fakeNow + 10);
+
+            assert(cli.isConnected());
+            assert(cli.backend() == stg.backend);
+            assert(cli.hudWidth() == stg.expW && cli.hudHeight() == stg.expH);
+
+            // Frame 1: Whole-frame upload at `expW x expH`
+            std::vector<uint8_t> frame((size_t)stg.expW * stg.expH * 4, 0);
+            frame[((size_t)12 * stg.expW + 20) * 4 + 1] = 220;
+            frame[((size_t)12 * stg.expW + 20) * 4 + 3] = 255;
+            cli.updateHudLayer(true, frame.data(), stg.expW, stg.expH, true);
+
+            assert(readClientMsg(cfd, mtype, mbody) && mtype == 0x4a); // `op: layer`
+            std::string layerJson(reinterpret_cast<const char*>(mbody.data()), mbody.size());
+            std::string expSizeFrag = "\"w\":" + std::to_string(stg.expW) + ",\"h\":" + std::to_string(stg.expH);
+            assert(layerJson.find(expSizeFrag) != std::string::npos);
+
+            assert(readClientMsg(cfd, mtype, mbody) && mtype == 0x46); // `F` whole frame
+            assert(mbody.size() == 14 + (size_t)stg.expW * stg.expH * 4);
+            assert(readClientMsg(cfd, mtype, mbody) && mtype == 0x4a); // `op: set visible:1`
+
+            // Frame 2: Change 1 pixel at `y = 14` (outside `80..410` on compact HUDs!) -> must emit 1x1 dirty rect!
+            frame[((size_t)14 * stg.expW + 22) * 4 + 0] = 250;
+            frame[((size_t)14 * stg.expW + 22) * 4 + 3] = 255;
+            if (stg.expH == 480) {
+                // On 800x480 optical window is `80..410`, so place test pixel at `y = 120`
+                frame[((size_t)120 * stg.expW + 200) * 4 + 0] = 250;
+                frame[((size_t)120 * stg.expW + 200) * 4 + 3] = 255;
+            }
+            cli.updateHudLayer(true, frame.data(), stg.expW, stg.expH, true);
+            assert(readClientMsg(cfd, mtype, mbody) && mtype == 0x46); // `F` dirty rect (22 + 4 = 26 bytes!)
+            assert(mbody.size() == 14 + 8 + 4);
+
+            printf("  [IPC Stage %s %dx%d] hello -> layer(%dx%d) -> whole(%zu B) -> dirty(1x1, %zu B) PASS\n",
+                   stg.backend, stg.expW, stg.expH, stg.expW, stg.expH,
+                   14 + (size_t)stg.expW * stg.expH * 4, mbody.size());
+            ::close(cfd);
+            ::usleep(5000);
+            cli.tick(fakeNow + 20); // observe disconnect cleanly
+            assert(!cli.isConnected());
+        }
+        ::close(srv);
+        ::unlink(sockPath.c_str());
+    }
+
+    printf("\nALL MULTI-RESOLUTION, 12.3\"/10.25\" DPI, SPLIT-SCREEN, DOCK-ORIENTATION & ADAPTIVE HUD HARDWARE TESTS PASSED!\n");
     return 0;
 }

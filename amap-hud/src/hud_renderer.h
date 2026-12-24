@@ -28,8 +28,9 @@ struct TurnGuidanceData {
 struct HudLayoutConfig {
     int canvasW = 800;
     int canvasH = 480;
-    int offsetX = 0; // User fine-tune offset (-120 .. +120)
-    int offsetY = 0; // User fine-tune offset (-80 .. +80)
+    bool isIdrive8 = false; // `backend == "id8"` (`353x203` HUD canvas entirely above native speed bar)
+    int offsetX = 0; // User fine-tune offset (-180 .. +180)
+    int offsetY = 0; // User fine-tune offset (-120 .. +120)
     bool showTurnAndLanes = true;
     bool showTrafficLight = true;
     bool showSpeedCamera = true;
@@ -51,12 +52,13 @@ public:
         const FramePerception* rawPerception = nullptr
     );
 
-    // Render 800x480 RGBA8 buffer ready for `cluster-render` HUD layer (`target: "hud"`)
+    // Render RGBA8 HUD buffer at `cfg.canvasW x cfg.canvasH` (`800x480` standard iDrive 7 HUD,
+    // `480x240` F40/F44 combiner HUD, or `353x203` iDrive 8 HUD) ready for `cluster-render`!
     static void renderHud800x480(
         const HudDisplayState& state,
         const TurnGuidanceData& turnData,
         const HudLayoutConfig& cfg,
-        std::vector<uint8_t>& outRgba800x480
+        std::vector<uint8_t>& outRgba
     );
 };
 

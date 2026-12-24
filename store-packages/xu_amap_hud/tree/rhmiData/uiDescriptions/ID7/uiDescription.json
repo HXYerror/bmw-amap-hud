@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.0 (路卡与车道居中 · 正常不缩放/超长弹性缩放 · 路口红绿灯零断流)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.3 (全昼夜分屏多车道 · 单引擎防黑屏版)", "type": "Text" } }
           ]
         },
         "21": {
@@ -133,7 +133,7 @@
           },
           "rows": [
             {
-              "Text": { "value": "右下角显示机油/水温与G值球 (油温水温均在80~100°C自动切G值球并记录U盘)", "type": "Text" },
+              "Text": { "value": "右下角显示机油/水温与G值球 (油温水温均在80~100°C自动切G值球)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
             }
           ]
@@ -149,6 +149,20 @@
             {
               "Text": { "value": "超速超过 +20% 时车内氛围灯带自动变红警示 (断电记忆原车色 · 减速自动恢复)", "type": "Text" },
               "eParam_RowSelected": { "value": true, "type": "Bool" }
+            }
+          ]
+        },
+        "35": {
+          "type": "checkBox",
+          "name": "xahScreenshots",
+          "properties": {
+            "Visible": { "value": 1, "type": "UInt" },
+            "Focusable": { "value": 3, "type": "UInt" }
+          },
+          "rows": [
+            {
+              "Text": { "value": "保存实车画面截图到 U 盘 (1帧/秒 · 异步无阻塞写入 bmw_captures/，默认关闭)", "type": "Text" },
+              "eParam_RowSelected": { "value": false, "type": "Bool" }
             }
           ]
         },
