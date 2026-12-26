@@ -649,6 +649,76 @@ int main(int argc, char** argv) {
         ::unlink(sockPath.c_str());
     }
 
+    printf("\n=== 8. Testing v0.8.4 No-Lane Card Stability, Updated Amap Cruise & Wallpaper-Agnostic Night Split-Screen ===\n");
+    {
+        // (a) Verify `session_20261225_072850` no-lane single-compartment card (`f0428` vs `f0429`) NEVER suffers rounded-corner sky bleed!
+        ImageBuf f428, f429;
+        std::string p428 = std::string(datasetRoot) + "/session_20261225_072850/frame_000428_20261225_073720_961.jpg";
+        std::string p429 = std::string(datasetRoot) + "/session_20261225_072850/frame_000429_20261225_073721_983.jpg";
+        if (f428.load(p428.c_str()) && f429.load(p429.c_str())) {
+            FramePerception fp1 = det.analyzeRGBA(f428.rgba.data(), f428.w, f428.h, true);
+            FramePerception fp2 = det.analyzeRGBA(f429.rgba.data(), f429.w, f429.h, true);
+            TurnGuidanceData td1 = HudCanvasRenderer::extractTurnCardFromAmap(f428.rgba.data(), f428.w, f428.h, fp1.mode, &fp1);
+            TurnGuidanceData td2 = HudCanvasRenderer::extractTurnCardFromAmap(f429.rgba.data(), f429.w, f429.h, fp2.mode, &fp2);
+            printf("  [No-lane corner-bleed regression] f428=%dx%d vs f429=%dx%d (hasLane=%d,%d)\n",
+                   td1.cardW, td1.cardH, td2.cardW, td2.cardH, fp1.cardHasLaneCompartment ? 1 : 0, fp2.cardHasLaneCompartment ? 1 : 0);
+            assert(td1.active && td2.active);
+            assert(td1.cardW <= 360 && td2.cardW <= 360);
+            assert(td1.cardW == td2.cardW && td1.cardH == td2.cardH);
+        }
+
+        // (b) Verify updated Dec 25 Amap Cruise UI (`f0050`, `f0138`, `f0900` — circular speed ball + Eagle-Eye shield + dual lights)
+        for (const char* rel : {
+            "session_20261225_072850/frame_000050_20261225_072955_922.jpg",
+            "session_20261225_072850/frame_000138_20261225_073152_021.jpg",
+            "session_20261225_072850/frame_000900_20261225_074603_189.jpg"
+        }) {
+            ImageBuf cr;
+            std::string full = std::string(datasetRoot) + "/" + rel;
+            if (cr.load(full.c_str())) {
+                FramePerception cfp = det.analyzeRGBA(cr.rgba.data(), cr.w, cr.h, true);
+                printf("  [Updated Cruise UI] %s -> mode=%d lights=%zu\n", rel, (int)cfp.mode, cfp.lights.size());
+                assert(cfp.mode == SceneMode::AmapCruise);
+            }
+        }
+
+        // (c) Verify Wallpaper-Agnostic Night Split-Screen (pure-black, red-tinted, teal-tinted CarPlay wallpapers)
+        ImageBuf spNight;
+        std::string spPath = std::string(datasetRoot) + "/session_20261224_094142/frame_000150_20261224_094415_592.jpg";
+        if (spNight.load(spPath.c_str())) {
+            struct WpTint { const char* name; int rAdd; int gAdd; int bAdd; bool pureBlackGutter; };
+            const WpTint tints[] = {
+                {"Pure-black CarPlay night", -32, -32, -46, true},
+                {"iOS Crimson-red night",    +36, -12, -24, false},
+                {"iOS Teal-emerald night",   -16, +26, +18, false},
+            };
+            for (const auto& wt : tints) {
+                std::vector<uint8_t> mod = spNight.rgba;
+                for (int y = 0; y < spNight.h; ++y) {
+                    for (int x = 1186; x < spNight.w; ++x) {
+                        uint8_t* p = &mod[((size_t)y * spNight.w + x) * 4];
+                        int lum = (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
+                        if (lum <= 115) {
+                            bool inGut = (x <= 1199) || (x >= 1903) || (y <= 17) || (y >= 354 && y <= 366) || (y >= 703);
+                            if (wt.pureBlackGutter && inGut) {
+                                p[0] = 2; p[1] = 2; p[2] = 3;
+                            } else {
+                                p[0] = (uint8_t)std::clamp((int)p[0] + wt.rAdd, wt.pureBlackGutter ? 16 : 0, 128);
+                                p[1] = (uint8_t)std::clamp((int)p[1] + wt.gAdd, wt.pureBlackGutter ? 16 : 0, 128);
+                                p[2] = (uint8_t)std::clamp((int)p[2] + wt.bAdd, wt.pureBlackGutter ? 18 : 0, 136);
+                            }
+                        }
+                    }
+                }
+                FramePerception mfp = det.analyzeRGBA(mod.data(), spNight.w, spNight.h, true);
+                TurnGuidanceData mtd = HudCanvasRenderer::extractTurnCardFromAmap(mod.data(), spNight.w, spNight.h, mfp.mode, &mfp);
+                printf("  [Night Wallpaper '%s'] mode=%d split=%d dist=%dm card=%dx%d\n",
+                       wt.name, (int)mfp.mode, mfp.isSplitScreenNav ? 1 : 0, mfp.turnDistanceMeters, mtd.cardW, mtd.cardH);
+                assert(mfp.mode == SceneMode::AmapNavigating && mfp.isSplitScreenNav && mtd.active && mtd.cardH == 162);
+            }
+        }
+    }
+
     printf("\nALL MULTI-RESOLUTION, 12.3\"/10.25\" DPI, SPLIT-SCREEN, DOCK-ORIENTATION & ADAPTIVE HUD HARDWARE TESTS PASSED!\n");
     return 0;
 }

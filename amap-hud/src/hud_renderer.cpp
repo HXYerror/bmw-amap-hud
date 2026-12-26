@@ -480,24 +480,53 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
         return out;
     }
 
-    const int minHdrH = (isSplitNav || isCompact123) ? 95 : 135;
+    const bool hasJuncDetail = (rawPerception && rawPerception->junctionDetail.active);
+    const int minHdrH = (isSplitNav || isCompact123 || hasJuncDetail) ? 72 : 135;
     if (navTopY <= 0 || navHdrBotY <= navTopY + minHdrH) return out;
 
     // Adaptive Compartment Coordinates supporting:
-    //   - 10.25" G20/G22 fullscreen (`x = 160..804` -> canonical inner `196..787`),
-    //   - 12.3" 6GT/G08/5er fullscreen (`x = 132..674` -> inner `142..664`),
+    //   - 10.25" G20/G22 fullscreen (`x = 160..804` -> canonical inner `196..776`),
+    //   - 12.3" 6GT/G08/5er fullscreen (`x = 132..674` -> inner `148..658`),
     //   - CarPlay split-screen dashboard top-right turn card (`x = 1324..1902` or `1202..1902`, dark OR light theme)!
+    const bool hasLaneTray = (rawPerception && rawPerception->cardHasLaneCompartment);
     const bool useAdaptiveBounds = (isSplitNav || isCompact123 || cardDarkInk || cardLeftX > 1000 || cardRightX < 740);
-    // Inset 16px inside CarPlay's rounded split-screen card corners (`r ~ 24px`) so curved wallpaper borders never count as dark ink!
-    const int x0 = useAdaptiveBounds ? std::clamp(cardLeftX + (isSplitNav ? 18 : 10), 0, w - 60) : 196;
-    const int x1 = useAdaptiveBounds ? std::clamp(cardRightX - (isSplitNav ? 18 : 10), x0 + 50, w - 1) : 787;
+    // Inset safely inside rounded card corners (`r ~ 24..28px`) so exterior bright sky/map bleeding into curved corners
+    // (especially at the bottom corners when `!hasLaneTray`, e.g. `frame_000428..000429` at `x=785..787, y=212`) NEVER counts as ink!
+    const int xInset = isSplitNav ? 22 : (isCompact123 ? 16 : 24);
+    const int x0 = useAdaptiveBounds ? std::clamp(cardLeftX + xInset, 0, w - 60) : 196;
+    const int x1 = useAdaptiveBounds ? std::clamp(cardRightX - xInset, x0 + 50, w - 1) : 776;
     const int y0 = std::max(10, navTopY + 12);
     // In CarPlay Split-Screen (`y = 20..346`), the grey bottom lane tray starts cleanly at `y = 265` (`lum` drops from `~221` to `~200`),
     // so cap `scanMaxY` above `y = 258` when `laneBar` is present!
-    const int splitHdrCapY = (isSplitNav && rawPerception && rawPerception->cardHasLaneCompartment) ? 258 : (navHdrBotY - 6);
-    const int scanMaxY = std::min(h - 4, isSplitNav ? std::min(navHdrBotY - 4, splitHdrCapY) : (navHdrBotY - 6));
-    const int minScanH = (isSplitNav || isCompact123) ? 72 : 110;
+    // On fullscreen single-compartment cards (`!hasLaneTray`, `navHdrBotY = exactBotY ~ 216..218`), maneuver text ends at `y <= 194`
+    // while `y = 204..218` is the bottom rounded corner bevel -> inset `14px` above `navHdrBotY`!
+    const int fullBotMargin = hasLaneTray ? 6 : (hasJuncDetail ? 6 : 14);
+    const int fullHdrCapY = isCompact123 ? (navTopY + 216) : (navTopY + 258);
+    const int splitHdrCapY = (isSplitNav && hasLaneTray) ? 258 : (navHdrBotY - 8);
+    const int scanMaxY = std::min(h - 4, isSplitNav
+        ? std::min(navHdrBotY - 6, splitHdrCapY)
+        : std::min(navHdrBotY - fullBotMargin, fullHdrCapY));
+    const int minScanH = (isSplitNav || isCompact123) ? 68 : 68;
     if (scanMaxY <= y0 + minScanH) return out;
+
+    // Explicit 4-corner rounded bevel exclusion mask so curved corners never pick up bright sky/map behind the card:
+    const int cornerR = isSplitNav ? 28 : 30;
+    const int cardBotBoundY = (rawPerception && rawPerception->navCardBottomY > navTopY) ? rawPerception->navCardBottomY : navHdrBotY;
+    auto isInsideRoundedCornerBevel = [&](int px, int py) -> bool {
+        bool nearLeft  = (px - cardLeftX < cornerR);
+        bool nearRight = (cardRightX - px < cornerR);
+        if (!nearLeft && !nearRight) return false;
+        int dx = nearLeft ? (cornerR - (px - cardLeftX)) : (cornerR - (cardRightX - px));
+        if (py - navTopY < cornerR) {
+            int dy = cornerR - (py - navTopY);
+            if (dx * dx + dy * dy > (cornerR - 2) * (cornerR - 2)) return true;
+        }
+        if (!hasLaneTray && cardBotBoundY - py < cornerR) {
+            int dy = cornerR - (cardBotBoundY - py);
+            if (dx * dx + dy * dy > (cornerR - 2) * (cornerR - 2)) return true;
+        }
+        return false;
+    };
 
     // On frosted pearl-white CarPlay split-screen cards, background luminance varies smoothly across columns (`lum = 185..235`)
     // due to CarPlay's translucent wallpaper blur! Compute per-column local background luminance (`colBgLum`) from clean top/bottom margins
@@ -570,6 +599,7 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
     const int primaryDeltaMin = cardDarkInk ? 68 : 45;
     for (int y = y0 + 4; y <= scanMaxY; ++y) {
         for (int x = x0; x <= x1; ++x) {
+            if (isInsideRoundedCornerBevel(x, y)) continue;
             const uint8_t* p = &rgba[((size_t)y * w + x) * 4];
             int d = 0; bool isGreen = false, isSec = false;
             if (isHeaderInkAt(x, p, d, isGreen, isSec)) {
@@ -583,22 +613,27 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
             }
         }
     }
-    const int minInkSpanY = (isSplitNav || isCompact123) ? 62 : 96;
+    const int minInkSpanY = (isSplitNav || isCompact123) ? 62 : (hasJuncDetail ? 56 : 96);
     const int minPrimaryInk = (isSplitNav || isCompact123) ? 160 : 220;
     if (primaryInkCount < minPrimaryInk || fgMaxY - fgMinY < minInkSpanY || fgMaxX <= fgMinX) return out;
 
     // SYMMETRIC TIGHT HORIZONTAL BOUNDS + NON-JITTERING QUANTIZED FIXED VERTICAL HEIGHTS:
     int minX = std::clamp(fgMinX - 4, x0, x1 - 40);
-    int maxX = std::clamp(std::max(minX + 80, fgMaxX + 4), minX + 80, x1);
+    int rawW = std::max(80, (fgMaxX + 4) - minX + 1);
+    // Quantize width in 8px steps so 1..3px anti-aliased digit ticks never micro-jitter `drawX` or `scale`:
+    int quantW = ((rawW + 7) / 8) * 8;
+    int maxX = std::clamp(minX + quantW - 1, minX + 79, x1);
     int minY = 0;
     int maxY = 0;
     if (isSplitNav) {
         // Real CarPlay split-screen navigation glyphs sit at:
         //   - `y = 67..207` (1-line with lane tray) or `y = 52..246` (2-line with lane tray) -> `minY = navTopY + 40`
-        //   - `y = 112..252` (single-compartment vertically centered card with NO lane tray, e.g. `12米 请行驶到出入口` / `567米 进入 创苑路`) -> `minY = fgMinY - 12`
+        //   - `y = 112..252` (single-compartment vertically centered card with NO lane tray, e.g. `12米 请行驶到出入口` / `567米 进入 创苑路`)
+        //     -> fixed canonical top `navTopY + 96` (`y = 116..277`, `fixedH = 162`) so height NEVER bobs with `fgMinY` or `hdrBotY`!
         //   - `y = 32..60` (synthetic/compact test cards) -> `minY = navTopY + 8`
         if (fgMinY >= navTopY + 82) {
-            minY = std::max(y0, fgMinY - 12);
+            minY = std::max(y0, navTopY + 96);
+            if (fgMinY - 6 < minY) minY = std::max(y0, fgMinY - 6);
         } else if (fgMinY >= navTopY + 34) {
             minY = navTopY + 40;
         } else {
@@ -606,8 +641,15 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
         }
         bool isTwoLineSplit = (fgMaxY - minY >= 164);
         int fixedH = isTwoLineSplit ? 198 : 162;
-        maxY = std::min(scanMaxY, minY + fixedH - 1);
-        if (maxY < fgMaxY + 4) maxY = std::min(scanMaxY, fgMaxY + 4);
+        maxY = minY + fixedH - 1;
+        // Keep exact `fixedH` height even when `scanMaxY` sits near `261..268` on single-compartment split cards:
+        if (!hasLaneTray && maxY <= std::min(h - 4, navTopY + 266)) {
+            // Safe inside Tile B (`y = 18..354`)!
+        } else if (maxY > scanMaxY) {
+            maxY = scanMaxY;
+            minY = std::max(y0, maxY - fixedH + 1);
+        }
+        if (maxY < fgMaxY + 4) maxY = std::min(h - 4, fgMaxY + 4);
         if (maxY - minY < 60) return out;
     } else if (isCompact123) {
         minY = std::max(y0, navTopY + 12);
@@ -616,9 +658,10 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
         if (minY + fixedH - 1 >= h - 2) return out;
         maxY = minY + fixedH - 1;
     } else {
-        minY = std::max(y0, navTopY + 16);
-        bool isTwoLineCard = (navHdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
-        int fixedH = isTwoLineCard ? 222 : 166;
+        bool isCompactJuncHdr = hasJuncDetail && (navHdrBotY - navTopY <= 110);
+        minY = std::max(y0, navTopY + (isCompactJuncHdr ? 8 : 16));
+        bool isTwoLineCard = !isCompactJuncHdr && (navHdrBotY - navTopY >= 232) && (fgMaxY - minY >= 174);
+        int fixedH = isCompactJuncHdr ? 76 : (isTwoLineCard ? 222 : 166);
         if (minY + fixedH - 1 >= h - 2) return out;
         maxY = minY + fixedH - 1;
     }
@@ -632,10 +675,16 @@ TurnGuidanceData HudCanvasRenderer::extractTurnCardFromAmap(
 
     for (int y = 0; y < ch; ++y) {
         for (int x = 0; x < cw; ++x) {
-            const uint8_t* p = &rgba[((size_t)(minY + y) * w + (minX + x)) * 4];
+            int srcX = minX + x;
+            int srcY = minY + y;
             uint8_t* dst = &out.cardRgba[((size_t)y * cw + x) * 4];
+            if (isInsideRoundedCornerBevel(srcX, srcY)) {
+                dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                continue;
+            }
+            const uint8_t* p = &rgba[((size_t)srcY * w + srcX) * 4];
             int d = 0; bool isGreen = false, isSec = false;
-            if (!isHeaderInkAt(minX + x, p, d, isGreen, isSec)) {
+            if (!isHeaderInkAt(srcX, p, d, isGreen, isSec)) {
                 dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
             } else if (isGreen) {
                 dst[0] = (uint8_t)std::min(255, (int)p[0] + 10);

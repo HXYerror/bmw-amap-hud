@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.3 (全昼夜分屏多车道 · 单引擎防黑屏版)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.4 (全昼夜分屏多车道 · 单引擎防黑屏版)", "type": "Text" } }
           ]
         },
         "21": {

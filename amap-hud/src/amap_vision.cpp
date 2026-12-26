@@ -25,7 +25,10 @@ inline int lumOf(Pixel p) {
 
 inline bool isDarkNavyCard(Pixel p) {
     // Unifies VAAPI studio-range JPEG (`R ~ 16..34`) and raw Weston full-range DRM (`R ~ 0..22`,
-    // including full-range anti-aliased dark navy `(0, 0..1, 7..16)` & lane tray `(0, 3..5, 8..11)`)!
+    // including ultra-dark full-range night cards `(0, 1..4, 2..16)` & lane tray `(0, 3..5, 8..11)`)!
+    if (p.r <= 6 && p.g <= 10 && p.b >= 2 && p.b <= 16 && (int)p.b >= (int)p.r + 1) {
+        return true;
+    }
     return p.r <= 58 &&
            p.g <= 72 &&
            p.b >= 6 && p.b <= 98 &&
@@ -47,12 +50,13 @@ inline bool isSplitLightCardBg(Pixel p) {
 }
 
 inline bool isSplitDarkCardBg(Pixel p) {
-    // Nighttime CarPlay split-screen frosted turn card + translucent lane tray:
-    // Covers dark navy (`24,32,46`), neutral charcoal (`mx <= 72`), AND translucent purple-blue wallpaper (`40..98, 44..104, 58..134`)!
+    // Nighttime CarPlay split-screen frosted turn card + translucent lane tray (wallpaper-agnostic!):
+    // Covers dark navy (`24,32,46`), pure black / charcoal (`14..72`), purple-blue (`40..98, 44..104, 58..134`),
+    // AND warm amber / red / teal / green iOS 18/26 frosted night wallpapers (`lum <= 118, sat <= 68`)!
     int mx = std::max({p.r, p.g, p.b});
     int mn = std::min({p.r, p.g, p.b});
-    return isDarkNavyCard(p) || (mx <= 72 && (mx - mn) <= 18) ||
-           (lumOf(p) <= 108 && p.r <= 98 && p.g <= 104 && p.b <= 136 && (mx - mn) <= 46);
+    return isDarkNavyCard(p) || (mx <= 76 && (mx - mn) <= 24) ||
+           (lumOf(p) <= 118 && p.r <= 136 && p.g <= 136 && p.b <= 152 && (mx - mn) <= 68);
 }
 
 // Dark translucent traffic-light capsule background with explicit Day / Night dual-branch palette:
@@ -141,7 +145,8 @@ inline bool isInsideFixedAmapUiChrome(int x, int y, SceneMode mode, int turnCard
         }
         if (y >= AmapFixedLayout::kBottomRoadBarMinY) return true;
     } else if (mode == SceneMode::AmapCruise) {
-        if (x <= 680 && y <= 118) return true;
+        if (x <= 685 && y <= 182) return true; // Top-left Cruise speed circle `(230, 98)` + optional blue Cruise lane bar `[295..665, 44..136]`
+        if (x >= 1840 && y <= 76) return true; // Top-right Cruise Eagle-Eye shield icon `[1855..1895, 30..64]`
     }
     return false;
 }
@@ -208,18 +213,11 @@ bool hasAmapWatermarkLogo(const uint8_t* rgba, int w, int x0, int y0, int x1, in
 bool hasCarPlayLeftDock(const uint8_t* rgba, int w, int h) {
     if (w < 1920 || h < 720) return false;
 
-    // 1) Reject BMW native iDrive / 360 camera / parking screens immediately:
-    //    BMW native screens always have a pitch-black top status bar across `y = 18` (`lum <= 18`).
-    int bmwTopBlack = 0;
-    for (int x = 200; x <= 1600; x += 50) {
-        if (lumOf(getPx(rgba, w, x, 18)) <= 18) bmwTopBlack++;
-    }
-    if (bmwTopBlack >= 24) return false;
-
-    // 2) Verify CarPlay's frosted-glass left dock:
+    // 1) Verify CarPlay's frosted-glass left dock:
     //    - 10.25" G20/G22 dock spans `x: 8..154` (sample `x=16` & `x=128`)
     //    - 12.3" 6GT/G30/G08/X5 dock spans `x: 6..118` (sample `x=16` & `x=104`)
     int frosted1025 = 0, frosted123 = 0;
+    int darkDock1025 = 0, darkDock123 = 0;
     for (int y = 80; y <= 656; y += 16) {
         Pixel p1 = getPx(rgba, w, 16, y);
         Pixel p2 = getPx(rgba, w, 128, y);
@@ -236,7 +234,53 @@ bool hasCarPlayLeftDock(const uint8_t* rgba, int w, int h) {
             std::abs(l1 - l3) <= 42 && wid1 <= 88 && wid3 <= 88) {
             frosted123++;
         }
+        // Pure-black CarPlay night wallpaper (`dock lum ~ 10..24`):
+        if (l1 >= 10 && l1 <= 250 && l2 >= 10 && l2 <= 250 &&
+            std::abs(l1 - l2) <= 36 && wid1 <= 88 && wid2 <= 88) {
+            darkDock1025++;
+        }
+        if (l1 >= 10 && l1 <= 250 && l3 >= 10 && l3 <= 250 &&
+            std::abs(l1 - l3) <= 36 && wid1 <= 88 && wid3 <= 88) {
+            darkDock123++;
+        }
     }
+
+    // 2) Reject BMW native iDrive / 360 camera / parking screens:
+    //    BMW native screens ALWAYS have a pitch-black top status bar across `y = 18` (`lum <= 18`) AND a horizontal white/orange
+    //    header divider at `y = 74..82` (or NO CarPlay clock/5G/app icons inside `x = 18..96`)!
+    //    In contrast, deep-night CarPlay Amap can have a dark night sky at `y = 18`, while CarPlay's left pill dock ALWAYS has
+    //    crisp bright status clock (`y = 40..72`) + colorful app icons (`y = 210..480`) AND NO full-width BMW status bar!
+    int bmwTopBlack = 0;
+    for (int x = 200; x <= 1600; x += 50) {
+        if (lumOf(getPx(rgba, w, x, 18)) <= 18) bmwTopBlack++;
+    }
+    if (bmwTopBlack >= 24) {
+        // Check if this is genuinely CarPlay with a dark night sky (bright CarPlay clock at top-left + colorful CarPlay app icons,
+        // and NO BMW native top-right status icons at `x = 1650..1890, y = 26..56`):
+        int cpClockInk = 0, cpColorApp = 0, bmwTopRightUi = 0;
+        for (int y = 34; y <= 76; y += 3) {
+            for (int x = 24; x <= 112; x += 4) {
+                if (lumOf(getPx(rgba, w, x, y)) >= 175) cpClockInk++;
+            }
+        }
+        for (int y = 200; y <= 500; y += 8) {
+            for (int x = 28; x <= 102; x += 8) {
+                Pixel p = getPx(rgba, w, x, y);
+                int sat = std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b});
+                if (sat >= 85 && std::max({p.r, p.g, p.b}) >= 165) cpColorApp++;
+            }
+        }
+        for (int y = 24; y <= 58; y += 4) {
+            for (int x = 1620; x <= 1895; x += 8) {
+                if (lumOf(getPx(rgba, w, x, y)) >= 165) bmwTopRightUi++;
+            }
+        }
+        bool genuineNightCarPlay = (darkDock1025 >= 24 || darkDock123 >= 24) &&
+                                   cpClockInk >= 14 && cpColorApp >= 18 && bmwTopRightUi <= 10;
+        if (!genuineNightCarPlay) return false;
+        return true;
+    }
+
     return frosted1025 >= 22 || frosted123 >= 22;
 }
 
@@ -509,6 +553,32 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
         hasAmapWatermarkLogo(rgba1920, w, 676, 656, 738, 700)) {
         return false;
     }
+    //    Fullscreen Amap Cruise ALWAYS places the blue Eagle-Eye shield icon at top-right `1850..1900, 28..64`
+    //    AND 4 circular tool buttons down `x = 1805..1905` (`3D车道级` at `y = 256`, `+` at `y = 530`, `-` at `y = 668`),
+    //    which NEVER exist inside CarPlay Split-Screen's top-right Turn Card or bottom-right Music Card!
+    {
+        int topRightBlueShield = 0, dayCruisePills = 0, dayCruiseDarkChars = 0;
+        for (int y = 28; y <= 64; y += 3) {
+            for (int x = 1852; x <= 1898; x += 3) {
+                Pixel bp = getPx(rgba1920, w, x, y);
+                if (bp.b >= 145 && bp.r <= 90 && (int)bp.b - bp.r >= 65) topRightBlueShield++;
+            }
+        }
+        if (topRightBlueShield >= 18) return false;
+        // Also guard classic Fullscreen Daytime Cruise (`[退出巡航]` `[已静音]` + `[停车推荐]` at `x = 1720..1885, y = 28..94`):
+        for (int y = 28; y <= 94; y += 4) {
+            for (int x = 1720; x <= 1885; x += 4) {
+                Pixel p = getPx(rgba1920, w, x, y);
+                int lum = lumOf(p);
+                if (lum >= 200 && std::abs((int)p.r - p.b) <= 36) dayCruisePills++;
+                else if (lum <= 85) dayCruiseDarkChars++;
+            }
+        }
+        if (dayCruisePills >= 260 && dayCruiseDarkChars >= 95 && dayCruiseDarkChars <= 260 &&
+            hasAmapWatermarkLogo(rgba1920, w, 160, 656, 215, 696)) {
+            return false;
+        }
+    }
 
     auto pxDiff = [&](int x1, int y1, int x2, int y2) -> int {
         Pixel a = getPx(rgba1920, w, x1, y1);
@@ -520,7 +590,7 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
     //    - 10.25" (G20/G22/G30): Left Map `[156..1185]`, Vertical Gutter `x=1191`, Right Stack `[1200..1902]`
     //    - 12.3"  (6GT/5er/X5) : Left Map `[124..1308]`, Vertical Gutter `x=1315`, Right Stack `[1324..1902]`
     auto matchSplitGeometry = [&](bool is123, int mapX0, int mapX1, int gutX, int cardX0) -> bool {
-        // (a) Right-stack outer card border at `x ~ 1902..1908` (vs wallpaper `1911..1916`), OR clean uniform card interior in synthetic tests:
+        // (a) Right-stack outer card border at `x ~ 1902..1908` (vs wallpaper `1911..1916`), including pure-black CarPlay night wallpaper (`card lum ~ 14..24`, `gutter ~ 0..4`):
         int rightEdgeSteps = 0;
         for (int y : {84, 148, 212, 290, 430, 520, 610}) {
             int inLum = lumOf(getPx(rgba1920, w, 1898, y));
@@ -530,7 +600,9 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
                 minSeam = std::min(minSeam, sl);
                 maxSeam = std::max(maxSeam, sl);
             }
-            if (inLum - minSeam >= 14 || maxSeam - inLum >= 14 || pxDiff(1898, y, 1914, y) >= 22) {
+            int reqStep = (minSeam <= 10 && inLum >= 10) ? 8 : 14;
+            int reqDiff = (minSeam <= 10 && inLum >= 10) ? 12 : 22;
+            if (inLum - minSeam >= reqStep || maxSeam - inLum >= 14 || pxDiff(1898, y, 1914, y) >= reqDiff) {
                 rightEdgeSteps++;
             }
         }
@@ -548,8 +620,10 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
             }
             int cardInL = lumOf(getPx(rgba1920, w, cardX0 + 8, y));
             int gutL    = lumOf(getPx(rgba1920, w, gutX, y));
-            if (cardInL - minBorderL >= 12 || gutL - minBorderL >= 12 ||
-                pxDiff(mapX1 - 8, y, gutX, y) >= 20 || pxDiff(gutX, y, cardX0 + 8, y) >= 20) {
+            int reqVStep = (gutL <= 10 && cardInL >= 10) ? 8 : 12;
+            int reqVDiff = (gutL <= 10 && cardInL >= 10) ? 12 : 20;
+            if (cardInL - minBorderL >= reqVStep || gutL - minBorderL >= 12 ||
+                pxDiff(mapX1 - 8, y, gutX, y) >= reqVDiff || pxDiff(gutX, y, cardX0 + 8, y) >= reqVDiff) {
                 vStep++;
             }
         }
@@ -575,10 +649,12 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
                     minSeamL = std::min(minSeamL, gl);
                     maxSeamL = std::max(maxSeamL, gl);
                 }
-                bool hasEdge = (lTopIn - minSeamL >= 14) || (maxSeamL - lTopIn >= 14) ||
-                               (lBotIn - minSeamL >= 14) || (maxSeamL - lBotIn >= 14) ||
-                               (pxDiff(x, yAbove, x, (yGutter0 + yGutter1) / 2) >= 24 &&
-                                pxDiff(x, yBelow, x, (yGutter0 + yGutter1) / 2) >= 24);
+                int reqHStep = (gutMidL <= 10 && lTopIn >= 10 && lBotIn >= 10) ? 8 : 14;
+                int reqHDiff = (gutMidL <= 10 && lTopIn >= 10 && lBotIn >= 10) ? 12 : 24;
+                bool hasEdge = (lTopIn - minSeamL >= reqHStep) || (maxSeamL - lTopIn >= 14) ||
+                               (lBotIn - minSeamL >= reqHStep) || (maxSeamL - lBotIn >= 14) ||
+                               (pxDiff(x, yAbove, x, (yGutter0 + yGutter1) / 2) >= reqHDiff &&
+                                pxDiff(x, yBelow, x, (yGutter0 + yGutter1) / 2) >= reqHDiff);
                 // Simultaneously require that the Left Map at the exact same `yGutter` does NOT have this horizontal card split!
                 if (hasEdge) hStepCols++;
             }
@@ -632,7 +708,8 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
     bool navWatermark1025 = hasAmapWatermarkLogo(rgba, w, 825, 656, 878, 696);
     bool navWatermark123  = hasAmapWatermarkLogo(rgba, w, 676, 656, 738, 700);
     bool navWatermark     = navWatermark1025 || navWatermark123;
-    bool cruiseWatermark  = hasAmapWatermarkLogo(rgba, w, 160, 656, 215, 696);
+    bool cruiseWatermark123 = hasAmapWatermarkLogo(rgba, w, 128, 656, 196, 700);
+    bool cruiseWatermark    = hasAmapWatermarkLogo(rgba, w, 160, 656, 215, 696) || cruiseWatermark123;
 
     // 1) Fast exact path for canonical 10.25" dark-navy turn cards (`x = 160..804, yTop = 20 / 144`):
     //    Preserves 100% bit-identical scene & bottomY behavior across all 36,018 existing 10.25" benchmark frames!
@@ -990,22 +1067,26 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
                 }
             }
             int eagleEyeProbe = 0;
-            for (int y = 26; y <= 82; y += 5) {
-                for (int x = 1715; x <= 1890; x += 6) {
+            for (int y = 24; y <= 82; y += 4) {
+                for (int x = 1715; x <= 1902; x += 5) {
                     Pixel bp = getPx(rgba, w, x, y);
-                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEyeProbe++;
+                    if ((bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 55) ||
+                        (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) {
+                        eagleEyeProbe++;
+                    }
                 }
             }
-            int nightCruisePill = 0;
+            int nightCruisePill = 0, dayCruiseBall = 0;
             if (cruiseWatermark) {
                 for (int dy : {-24, 0, 24}) {
                     for (int dx : {-42, 42}) {
                         Pixel cp = getPx(rgba, w, 236 + dx, 96 + dy);
                         if (isDarkNavyCard(cp) && cp.r <= 46) nightCruisePill++;
+                        if (lumOf(cp) >= 220 && std::abs((int)cp.r - cp.b) <= 28) dayCruiseBall++;
                     }
                 }
             }
-            if (!navWatermark && nightCruisePill < 4 &&
+            if (!navWatermark && nightCruisePill < 4 && dayCruiseBall < 5 &&
                 ((vSeam >= 11 && hGap >= 11) ||
                  (eagleEyeProbe < 8 && wTopRight < 350 && uniformGreyRight * 100 >= totalCardSamples * 72))) {
                 notSplitScreen = false;
@@ -1013,12 +1094,47 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
             }
         }
         // Check FULLSCREEN Cruise FIRST so Cruise frames are NEVER stolen by split-screen detector!
+        //   (a) Classic Daytime Cruise (`[0 km/h | 退出巡航]` + `[停车推荐]`):
         if (!navWatermark && notSplitScreen &&
             whitePillLeft >= 550 && darkChars >= 260 &&
             dSecondPill >= 120 && dSecondPill <= 600 &&
             wTopRight >= 500 && dTopRight >= 195 && dTopRight <= 450) {
             return SceneMode::AmapCruise;
         }
+        //   (b) Updated Amap Daytime Cruise (`session_20261225_072850` `f0014..f0177` & `f0841..f0915`):
+        //       Circular white Speedometer Ball at `(232, 94)` with vivid Amap-blue speed/`km/h` digits (`RGB ~ 26,107,255`),
+        //       plus top-right Eagle-Eye shield `[1855..1895, 30..64]` AND/OR `cruiseWatermark` (while strictly excluding Idle 2D map `[🎯 ⭐]` wide pill!):
+        if (!navWatermark && notSplitScreen) {
+            int whiteBallRing = 0, blueSpeedInk = 0, blueShield = 0, wideIdlePill = 0;
+            for (int dy : {-30, 0, 28}) {
+                for (int dx : {-44, 44}) {
+                    Pixel cp = getPx(rgba, w, 234 + dx, 94 + dy);
+                    if (lumOf(cp) >= 222 && std::abs((int)cp.r - cp.b) <= 28) whiteBallRing++;
+                }
+            }
+            for (int y = 58; y <= 138; y += 3) {
+                for (int x = 200; x <= 270; x += 3) {
+                    Pixel sp = getPx(rgba, w, x, y);
+                    if (sp.b >= 165 && sp.r <= 90 && (int)sp.b - sp.r >= 80) blueSpeedInk++;
+                }
+            }
+            for (int y = 26; y <= 68; y += 3) {
+                for (int x = 1848; x <= 1902; x += 3) {
+                    Pixel bp = getPx(rgba, w, x, y);
+                    if (bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 60) blueShield++;
+                }
+            }
+            // In Idle 2D map (`[🎯 ⭐]`), a uniform white pill spans `x = 170..450, y = 24..112` without blue speed digits at `x = 200..270`:
+            for (int x = 318; x <= 438; x += 15) {
+                Pixel mp = getPx(rgba, w, x, 66);
+                if (lumOf(mp) >= 232 && std::abs((int)mp.r - mp.b) <= 20) wideIdlePill++;
+            }
+            if (whiteBallRing >= 5 && blueSpeedInk >= 24 && wideIdlePill <= 6 &&
+                (blueShield >= 18 || cruiseWatermark)) {
+                return SceneMode::AmapCruise;
+            }
+        }
+        //   (c) Nighttime Cruise (classic & updated UI: dark speed circle at `(236, 96)` + white speed digits + `cruiseWatermark` or Eagle-Eye shield `[1715..1902]`):
         if (!navWatermark && notSplitScreen) {
             int darkCircle = 0, whiteSpeedInk = 0, eagleEye = 0;
             for (int dy : {-26, 0, 24}) {
@@ -1033,18 +1149,35 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
                     if (lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 175) whiteSpeedInk++;
                 }
             }
-            for (int y = 26; y <= 82; y += 5) {
-                for (int x = 1715; x <= 1890; x += 6) {
+            for (int y = 24; y <= 82; y += 4) {
+                for (int x = 1715; x <= 1902; x += 5) {
                     Pixel bp = getPx(rgba, w, x, y);
-                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
+                    if ((bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 55) ||
+                        (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
                 }
             }
-            if (darkCircle >= 4 && whiteSpeedInk >= 22 && (cruiseWatermark || eagleEye >= 8)) {
+            // Exclude Night Idle 2D map (`094142/f0072`), where `[🎯 ⭐]` is a wide frosted slate pill (`x = 170..455, y = 20..112`)
+            // with bright white star icon at `x = 350..425, y = 42..92` and ZERO `km/h` white text in `y = 114..138`!
+            int starIconInk = 0, lowerKmhInk = 0;
+            for (int y = 42; y <= 92; y += 3) {
+                for (int x = 350; x <= 425; x += 3) {
+                    if (lumOf(getPx(rgba, w, x, y)) >= 190) starIconInk++;
+                }
+            }
+            for (int y = 114; y <= 138; y += 2) {
+                for (int x = 208; x <= 264; x += 3) {
+                    Pixel sp = getPx(rgba, w, x, y);
+                    if (lumOf(sp) >= 175 && std::min({sp.r, sp.g, sp.b}) >= 150) lowerKmhInk++;
+                }
+            }
+            if (darkCircle >= 4 && whiteSpeedInk >= 22 && lowerKmhInk >= 6 &&
+                !(starIconInk >= 35 && lowerKmhInk < 4) &&
+                (cruiseWatermark || eagleEye >= 8)) {
                 int blueEagle = 0;
-                for (int y = 26; y <= 82; y += 4) {
-                    for (int x = 1715; x <= 1890; x += 5) {
+                for (int y = 24; y <= 82; y += 4) {
+                    for (int x = 1715; x <= 1902; x += 4) {
                         Pixel bp = getPx(rgba, w, x, y);
-                        if (bp.b >= 165 && bp.r <= 90 && (int)bp.b - bp.r >= 80) blueEagle++;
+                        if (bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 55) blueEagle++;
                     }
                 }
                 if (cruiseWatermark || blueEagle >= 8) {
@@ -1053,7 +1186,7 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
             }
         }
         if (!navWatermark && !notSplitScreen && !isCarPlaySplitDashboard) {
-            int darkCircle = 0, whiteSpeedInk = 0, eagleEye = 0;
+            int darkCircle = 0, whiteSpeedInk = 0, eagleEye = 0, lowerKmhInk = 0;
             for (int dy : {-26, 0, 24}) {
                 for (int dx : {-42, 42}) {
                     Pixel cp = getPx(rgba, w, 236 + dx, 96 + dy);
@@ -1066,18 +1199,25 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
                     if (lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 175) whiteSpeedInk++;
                 }
             }
-            for (int y = 26; y <= 82; y += 5) {
-                for (int x = 1715; x <= 1890; x += 6) {
-                    Pixel bp = getPx(rgba, w, x, y);
-                    if ((bp.b >= 165 && bp.r <= 90) || (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
+            for (int y = 114; y <= 138; y += 2) {
+                for (int x = 208; x <= 264; x += 3) {
+                    Pixel sp = getPx(rgba, w, x, y);
+                    if (lumOf(sp) >= 175 && std::min({sp.r, sp.g, sp.b}) >= 150) lowerKmhInk++;
                 }
             }
-            if (darkCircle >= 5 && whiteSpeedInk >= 25 && eagleEye >= 25) {
+            for (int y = 24; y <= 82; y += 4) {
+                for (int x = 1715; x <= 1902; x += 5) {
+                    Pixel bp = getPx(rgba, w, x, y);
+                    if ((bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 55) ||
+                        (lumOf(bp) >= 195 && std::min({bp.r, bp.g, bp.b}) >= 175)) eagleEye++;
+                }
+            }
+            if (darkCircle >= 5 && whiteSpeedInk >= 25 && lowerKmhInk >= 6 && eagleEye >= 12) {
                 int blueEagle = 0;
-                for (int y = 26; y <= 82; y += 4) {
-                    for (int x = 1715; x <= 1890; x += 5) {
+                for (int y = 24; y <= 82; y += 4) {
+                    for (int x = 1715; x <= 1902; x += 4) {
                         Pixel bp = getPx(rgba, w, x, y);
-                        if (bp.b >= 165 && bp.r <= 90 && (int)bp.b - bp.r >= 80) blueEagle++;
+                        if (bp.b >= 140 && bp.r <= 95 && (int)bp.b - bp.r >= 55) blueEagle++;
                     }
                 }
                 if (cruiseWatermark || blueEagle >= 8) {
@@ -3039,8 +3179,7 @@ void detectTrafficLights(const uint8_t* rgba, int w, int h, SceneMode mode, MapT
                     int cyCenter = std::max(14, maxY - rad);
                     bool fullOk = (cyCenter >= 26) && classifyBulbArrow(rgba, w, cx, cyCenter, rad, dir, &dirConf, mode);
                     if (!fullOk) {
-                        int stemHits = 0, lowerCenterStem = 0, lowerOuterPx = 0, leftWing = 0, rightWing = 0, maxMidHRun = 0, maxAnyHRun = 0;
-                        int leftLowHead = 0, rightLowHead = 0;
+                        int stemHits = 0, lowerCenterStem = 0, lowerOuterPx = 0, maxMidHRun = 0, maxAnyHRun = 0;
                         int shaftStartY = std::max(10, cyCenter + 5);
                         int midCutY = std::max(0, cyCenter - 16);
                         int minMidWhiteX = 9999, maxMidWhiteX = -1;
@@ -3062,8 +3201,6 @@ void detectTrafficLights(const uint8_t* rgba, int w, int h, SceneMode mode, MapT
                                     } else if (sy >= shaftStartY + 3 && std::abs(dx) >= 8) {
                                         lowerOuterPx++;
                                     }
-                                    if (dx <= -3) { leftWing++; if (sy >= cyCenter + 2) leftLowHead++; }
-                                    else if (dx >= 3) { rightWing++; if (sy >= cyCenter + 2) rightLowHead++; }
                                 } else {
                                     run = 0;
                                 }
@@ -6325,11 +6462,16 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
                                                  lumOf(pLBelow) <= headerRefLum + 2 && lumOf(pRBelow) <= headerRefLum + 2 &&
                                                  (lumOf(pLBelow) < headerRefLum || std::abs(lL - lumOf(pLBelow)) >= 1 ||
                                                   std::abs((int)pL.b - (int)pLBelow.b) >= 2);
-                        bool isDivRow = (std::abs(lL - lR) <= 6) &&
-                                        ((lL <= std::max(3, headerRefLum - 2)) || (lL >= headerRefLum + 4 && lL <= 95) ||
-                                         (std::abs(lL - lumOf(pLBelow)) >= 1 && belowIsDarkerTray));
+                        Pixel pLm1 = pickLeftGutterPx(y - 1);
+                        Pixel pRm1 = getPx(rgba, width, 752, y - 1);
+                        int lLm1 = lumOf(pLm1), lRm1 = lumOf(pRm1);
+                        bool isOddDivRow = (std::abs(lLm1 - lRm1) <= 6) && (lLm1 >= headerRefLum + 8 && lLm1 <= 115);
+                        bool isDivRow = ((std::abs(lL - lR) <= 6) &&
+                                         ((lL <= std::max(3, headerRefLum - 2)) || (lL >= headerRefLum + 4 && lL <= 95) ||
+                                          (std::abs(lL - lumOf(pLBelow)) >= 1 && belowIsDarkerTray))) ||
+                                        isOddDivRow;
                         if (isDivRow && belowIsDarkerTray && dividerY == 0) {
-                            dividerY = y;
+                            dividerY = isOddDivRow ? (y - 1) : y;
                             trayRefLum = (lumOf(pLBelow) + lumOf(pRBelow)) / 2;
                         }
                         if (isDivRow && belowIsDarkerTray) {
@@ -6361,8 +6503,8 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
                 exactBotY = lastBothNavyY;
                 res.navCardBottomY = exactBotY;
 
-                if (exactBotY >= 286 + yShift) {
-                    int candLaneTop = (dividerY >= 216 + yShift && exactBotY - dividerY >= 64 && exactBotY - dividerY <= 92)
+                if (exactBotY >= 286 + yShift || (dividerY >= 200 + yShift && exactBotY - dividerY >= 52)) {
+                    int candLaneTop = (dividerY >= 200 + yShift && exactBotY - dividerY >= 52 && exactBotY - dividerY <= 92)
                                       ? (dividerY + 2)
                                       : (exactBotY - 78);
                     Pixel trayL = getPx(rgba, width, 200, std::min(height - 2, candLaneTop + 26));
@@ -6395,6 +6537,21 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
                 }
                 if (!res.laneBar.active) {
                     extractJunctionDetailCard(rgba, width, height, res.mode, navTopButtonsOpen, res.junctionDetail);
+                    if (res.junctionDetail.active) {
+                        // Find the exact bottom row of the dark navy header above the 2D/3D junction illustration:
+                        //   - Compact 1-line junction header (`094106/f0038`): dark header `144..228`, green illustration `231..600`!
+                        //   - Standard 2-line 3D highway junction header (`000500/f05538`): dark header `20..202`, blue sky `205..`!
+                        int juncHdrBotY = res.navHeaderBottomY;
+                        for (int jy = res.navCardTopY + 72; jy <= std::min(height - 4, res.navHeaderBottomY); jy += 2) {
+                            Pixel pR = getPx(rgba, width, 752, jy);
+                            bool darkRow = isDarkNavyCard(pR) && lumOf(pR) <= headerRefLum + 6;
+                            if (!darkRow) {
+                                juncHdrBotY = jy - 2;
+                                break;
+                            }
+                        }
+                        res.navHeaderBottomY = std::min(res.navHeaderBottomY, std::max(res.navCardTopY + 78, juncHdrBotY));
+                    }
                 }
             } else if (navTopButtonsOpen) {
                 int dTest = readTurnCardDistanceMeters(rgba, width, height, res.mode, navTopButtonsOpen);
@@ -6505,11 +6662,16 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
                                                  lumOf(pLBelow) <= headerRefLum + 2 && lumOf(pRBelow) <= headerRefLum + 2 &&
                                                  (lumOf(pLBelow) < headerRefLum || std::abs(lL - lumOf(pLBelow)) >= 1 ||
                                                   std::abs((int)pL.b - (int)pLBelow.b) >= 2);
-                        bool isDivRow = (std::abs(lL - lR) <= 6) &&
-                                        ((lL <= std::max(3, headerRefLum - 2)) || (lL >= headerRefLum + 4 && lL <= 95) ||
-                                         (std::abs(lL - lumOf(pLBelow)) >= 1 && belowIsDarkerTray));
+                        Pixel pLm1 = pickLeftGutterPx(y - 1);
+                        Pixel pRm1 = getPx(rgba, width, rightG, y - 1);
+                        int lLm1 = lumOf(pLm1), lRm1 = lumOf(pRm1);
+                        bool isOddDivRow = (std::abs(lLm1 - lRm1) <= 6) && (lLm1 >= headerRefLum + 8 && lLm1 <= 115);
+                        bool isDivRow = ((std::abs(lL - lR) <= 6) &&
+                                         ((lL <= std::max(3, headerRefLum - 2)) || (lL >= headerRefLum + 4 && lL <= 95) ||
+                                          (std::abs(lL - lumOf(pLBelow)) >= 1 && belowIsDarkerTray))) ||
+                                        isOddDivRow;
                         if (isDivRow && belowIsDarkerTray && dividerY == 0) {
-                            dividerY = y;
+                            dividerY = isOddDivRow ? (y - 1) : y;
                             trayRefLum = (lumOf(pLBelow) + lumOf(pRBelow)) / 2;
                         }
                         if (isDivRow && belowIsDarkerTray) {
@@ -6602,11 +6764,18 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
                             res.isCompact123Layout, res.isSplitScreenNav, res.splitMapMaxX);
 
         // Cleanly classify `"正在加载..."` route-recalc overlay ONLY when no settled turn card is present!
+        // Note: when `skipVisualSpeed` is true (`extSpeed >= 0`), `res.visualSpeedKmh` was not evaluated (`-1`),
+        // so check `readAmapNavSpeedometerBall` on demand before ever demoting an active `navTopButtonsOpen` frame!
         if (res.mode == SceneMode::AmapNavigating && !res.isSplitScreenNav && navTopButtonsOpen &&
             (res.turnCardTransitioning || !res.isCompact123Layout) &&
-            res.turnDistanceMeters < 0 && res.visualSpeedKmh < 0 && res.lights.empty()) {
-            res.mode = SceneMode::AmapIdleOrOverview;
-            return res;
+            res.turnDistanceMeters < 0 && res.lights.empty()) {
+            int checkBallSpd = skipVisualSpeed
+                ? readAmapNavSpeedometerBall(rgba, width, height, res.mode, navTopButtonsOpen, res.isCompact123Layout)
+                : res.visualSpeedKmh;
+            if (checkBallSpd < 0) {
+                res.mode = SceneMode::AmapIdleOrOverview;
+                return res;
+            }
         }
     }
 

@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.3';
+const VERSION = '0.8.4';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -471,7 +471,17 @@ class AmapHudControlApp extends OnlineApp {
             }
         };
 
+        const clearStaleReverseFlags = () => {
+            if (this._infraGearLabel === 'R') this._infraGearLabel = '';
+            if (this._ptGearLabel === 'R') this._ptGearLabel = '';
+            if (this._canExplicitGear === 'R') this._canExplicitGear = '';
+            this._reverseLampOn = false;
+        };
+
         const resolveDetailedGear = () => {
+            if (this._lastSpeedKmh >= 18 && (this._canExplicitGear === 'D' || (this._ptGearLabel && this._ptGearLabel[0] !== 'R'))) {
+                clearStaleReverseFlags();
+            }
             if (this._reverseLampOn || this._canExplicitGear === 'R' || this._ptGearLabel === 'R' || this._infraGearLabel === 'R') {
                 return 'R';
             }
@@ -681,9 +691,13 @@ class AmapHudControlApp extends OnlineApp {
                                 const d = decodePowertrainDisplayGearbox(val);
                                 if (d) {
                                     if (d.prog) this._gearProg = d.prog;
-                                    if (d.pos === 'P' || d.pos === 'R' || d.pos === 'N') {
+                                    if (d.pos === 'P' || d.pos === 'N') {
+                                        clearStaleReverseFlags();
                                         this._ptGearLabel = d.pos;
+                                    } else if (d.pos === 'R') {
+                                        this._ptGearLabel = 'R';
                                     } else {
+                                        clearStaleReverseFlags();
                                         const pref = d.prog || this._gearProg || 'D';
                                         this._ptGearLabel = d.num >= 1 ? (pref + String(d.num)) : pref;
                                     }
@@ -692,9 +706,13 @@ class AmapHudControlApp extends OnlineApp {
                             } else if (attrName === 'statusGearboxDrive') {
                                 const d = decodeInfraGearboxDrive(val);
                                 if (d) {
-                                    if (d.pos === 'P' || d.pos === 'R' || d.pos === 'N') {
+                                    if (d.pos === 'P' || d.pos === 'N') {
+                                        clearStaleReverseFlags();
                                         this._infraGearLabel = d.pos;
+                                    } else if (d.pos === 'R') {
+                                        this._infraGearLabel = 'R';
                                     } else {
+                                        if (this._infraGearLabel === 'R') this._infraGearLabel = '';
                                         const pref = this._gearProg || 'D';
                                         this._infraGearLabel = d.num >= 1 ? (pref + String(d.num)) : pref;
                                     }
@@ -708,9 +726,13 @@ class AmapHudControlApp extends OnlineApp {
                                                      val.statusModeDrive === 'KOMFORT' || val.statusModeDrive === 'ECO' || val.statusModeDrive === 'STANDARD')) {
                                         this._driveModeSport = false;
                                     }
-                                    if (d.pos === 'P' || d.pos === 'R' || d.pos === 'N') {
+                                    if (d.pos === 'P' || d.pos === 'N') {
+                                        clearStaleReverseFlags();
                                         this._canExplicitGear = d.pos;
+                                    } else if (d.pos === 'R') {
+                                        this._canExplicitGear = 'R';
                                     } else if (d.pos === 'D') {
+                                        clearStaleReverseFlags();
                                         this._canExplicitGear = 'D';
                                     } else if (this._canExplicitGear === 'P' || this._canExplicitGear === 'R' || this._canExplicitGear === 'N') {
                                         this._canExplicitGear = '';
@@ -731,7 +753,8 @@ class AmapHudControlApp extends OnlineApp {
                                 if (rv === 2 || rv === 'RUECKWAERTSGANG') {
                                     this._infraGearLabel = 'R';
                                     pushPowertrain(true);
-                                } else if (this._infraGearLabel === 'R' && (rv === 1 || rv === 'KEIN_RUECKWAERTSGANG')) {
+                                } else if (this._infraGearLabel === 'R' &&
+                                           (rv === 0 || rv === 1 || rv === 3 || rv === 'KEIN_RUECKWAERTSGANG' || rv === 'SIGNAL_UNGUELTIG')) {
                                     this._infraGearLabel = '';
                                     pushPowertrain(true);
                                 }
@@ -1415,7 +1438,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.3 (全昼夜分屏多车道 · 单引擎防黑屏版)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.4 (全昼夜分屏多车道 · 单引擎防黑屏版)');
         this._setSelected(COMP_ENABLE,      online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,        online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,       online ? !!s.show_light : true);

@@ -330,11 +330,14 @@ public:
     // - ZERO persistent FIFO pipe -> `winston-grabber` NEVER blocks in `write()` holding a Weston DRM/Wayland buffer!
     // - Adaptive load-aware backoff: backs off automatically if Weston surface grab takes > 180ms (e.g. RVC 360 camera switch).
     bool pollFrame(int fps, bool activeNavScene, bool reverseGearOrCamera, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
-        if (reverseGearOrCamera) {
-            return false; // NEVER touch Weston while driver is in Reverse (`R`) / 360 Panoramic Camera!
-        }
         int effectiveFps = activeNavScene ? std::clamp(fps, 2, 4) : 1;
         int intervalMs = activeNavScene ? std::max(250, 1000 / std::max(1, effectiveFps)) : 1200;
+        if (reverseGearOrCamera) {
+            // Ultra-gentle 0.5 Hz (`2000ms`) backoff during low-speed Reverse (`R`) / 360 camera:
+            // keeps Weston ~99% idle so APIX3 `NO SIGNAL` is impossible, while NEVER permanently freezing Amap capture
+            // if a SOME/IP reverse attribute ever lags or glitches!
+            intervalMs = std::max(intervalMs, 2000);
+        }
         if (lastGrabElapsedMs_ > 320) {
             intervalMs = std::max(intervalMs, 1500); // Weston busy (e.g. camera / resolution transition) -> yield 1.5s!
         } else if (lastGrabElapsedMs_ > 180) {
@@ -841,6 +844,7 @@ int main(int argc, char** argv) {
     int64_t liveSomeipRpmMs = 0;
     char liveSomeipGear[8] = {};
     int64_t liveSomeipGearMs = 0;
+    int64_t liveReverseEnteredMs = 0;
     int liveSomeipThrottlePct = -1;
     int64_t liveSomeipThrottleMs = 0;
     int liveSomeipBrakePct = -1;
@@ -1110,7 +1114,7 @@ int main(int argc, char** argv) {
         char buf[2560];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.3\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.4\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
             "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
             "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_res\":\"%dx%d\",\"hud_backend\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\",\"hud_layer\":\"%s\","
@@ -1283,7 +1287,10 @@ int main(int argc, char** argv) {
                 }
                 std::string gr = getJsonStr(line, "gear");
                 if (!gr.empty() && gr.size() <= 4) {
-                    if (gr != liveSomeipGear) powertrainChanged = true;
+                    if (gr != liveSomeipGear) {
+                        powertrainChanged = true;
+                        if (gr[0] == 'R') liveReverseEnteredMs = now;
+                    }
                     std::snprintf(liveSomeipGear, sizeof(liveSomeipGear), "%s", gr.c_str());
                     liveSomeipGearMs = now;
                 }
@@ -1376,11 +1383,16 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // 3. Poll non-blocking one-shot SHM frame (4fps when CarPlay Amap is active, 1.2s idle probe otherwise, 0Hz in Reverse!)
+        // 3. Poll non-blocking one-shot SHM frame (4fps when CarPlay Amap is active, 1.2s idle probe otherwise, 0.5Hz gentle backoff in low-speed Reverse)
+        int extSpeed = getFreshSomeipSpeed(now);
         bool activeNavScene = (hudState.mode == SceneMode::AmapNavigating || hudState.mode == SceneMode::AmapCruise);
-        bool inReverseGear = (liveSomeipGear[0] == 'R' && (now - liveSomeipGearMs) <= 60000);
-        if (inReverseGear && hudState.visible) {
-            // Driver shifted into Reverse (`R` / 360 camera) -> immediately hide HUD nav overlay and release Weston!
+        bool inReverseGear = (liveSomeipGear[0] == 'R' &&
+                              (now - liveSomeipGearMs) <= 8000 &&
+                              (liveReverseEnteredMs > 0 && (now - liveReverseEnteredMs) <= 45000) &&
+                              (extSpeed < 0 || extSpeed <= 15));
+        if (inReverseGear && hudState.visible && (now - liveReverseEnteredMs) <= 2200) {
+            // Driver just shifted into Reverse (`R` / 360 camera) -> hide stale nav HUD immediately;
+            // gentle 0.5Hz probe will restore Amap automatically as soon as CarPlay returns to screen!
             tracker.reset();
             hudState = {};
             lastTurn = {};
@@ -1390,7 +1402,6 @@ int main(int argc, char** argv) {
         bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, inReverseGear, rgba1920, now);
         bool needHudRender = false;
 
-        int extSpeed = getFreshSomeipSpeed(now);
         if (gotNewFrame && rgba1920.size() == (size_t)1920 * 720 * 4) {
             lastRaw = detector.analyzeRGBA(rgba1920.data(), 1920, 720, extSpeed >= 0);
             if (lastRaw.mode != SceneMode::NotAmap) {
@@ -1416,6 +1427,28 @@ int main(int argc, char** argv) {
             if (hudState.mode == SceneMode::AmapNavigating && cfg.showTurnAndLanes) {
                 auto extracted = HudCanvasRenderer::extractTurnCardFromAmap(rgba1920.data(), 1920, 720, hudState.mode, &lastRaw);
                 if (extracted.active) {
+                    // Stabilize width across monotonic single-maneuver countdowns so 1-digit/anti-aliasing drops
+                    // near `448px` (e.g. `1000米` -> `999米` or 2px AA noise) never cause the HUD card scale to pump:
+                    if (lastTurn.active && extracted.cardH == lastTurn.cardH &&
+                        hudState.laneBar.active == lastTurnLanes.active &&
+                        std::abs(extracted.cardW - lastTurn.cardW) <= 12) {
+                        // Keep width steady within 12px deadband when both fit inside `448px` (`scale = 0.50f` either way),
+                        // or when straddling `448px` so scale never oscillates!
+                        if ((extracted.cardW > 448) != (lastTurn.cardW > 448)) {
+                            // Pad narrower crop with transparent right columns to match `max(cw)` so `scale` stays locked
+                            int targetW = std::max(extracted.cardW, lastTurn.cardW);
+                            if (targetW > extracted.cardW && targetW <= 580) {
+                                std::vector<uint8_t> padded((size_t)targetW * extracted.cardH * 4, 0);
+                                for (int py = 0; py < extracted.cardH; ++py) {
+                                    std::memcpy(&padded[(size_t)py * targetW * 4],
+                                                &extracted.cardRgba[(size_t)py * extracted.cardW * 4],
+                                                (size_t)extracted.cardW * 4);
+                                }
+                                extracted.cardW = targetW;
+                                extracted.cardRgba.swap(padded);
+                            }
+                        }
+                    }
                     lastTurn = std::move(extracted);
                     lastTurnLanes = hudState.laneBar;
                     lastTurnSeenMs = now;

@@ -2,8 +2,8 @@
 """
 Builds the installable `mgu-store` catalog repository (`dist/mgu-repo/xu-amap-tools/`)
 containing the unified single-plugin Amap CarPlay HUD Enhancer:
-  - `xu-amap-hud@0.8.3.tgz` (C++17 HUD engine with built-in optional async USB screenshot switch, default OFF)
-  - `xu_amap_hud@0.8.3.tgz` (iDrive 7 HMI settings & SOME/IP telemetry bridge)
+  - `xu-amap-hud@0.8.4.tgz` (C++17 HUD engine with built-in optional async USB screenshot switch, default OFF)
+  - `xu_amap_hud@0.8.4.tgz` (iDrive 7 HMI settings & SOME/IP telemetry bridge)
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACK_MTIME = 1792281600
 
-HUD_VERSION = "0.8.3"
+HUD_VERSION = "0.8.4"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 

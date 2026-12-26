@@ -4,7 +4,7 @@
 
 ---
 
-## 核心特性 (`v0.8.3`)
+## 核心特性 (`v0.8.4`)
 
 1. **高德导航视觉增强（全屏 & CarPlay 分屏 · 全昼夜自适应）**
    - **全屏 / 分屏三阶段切块识别**：自动区分全屏高德与 CarPlay 分屏仪表盘（左图 + 右上转向卡 + 右下歌词区自动隔离），全昼夜提取转向引导卡、距离数字、多车道箭头栏（含夜间分屏浅灰底车道栏自适应对比度）、绿牌高速出口盾牌及 2D/3D 路口放大示意图。
@@ -66,7 +66,7 @@ make CXX=x86_64-linux-gnu-g++ strip
 python3 store-packages/build_store_repo.py
 ```
 
-构建产物输出至 `store-packages/dist/mgu-repo/xu-amap-tools/`（包含 `catalog.json`、`xu-amap-hud@0.8.3.tgz`、`xu_amap_hud@0.8.3.tgz`、`xu_amap_hud.png`）。发布到 GitHub Release 后，车机 `mgu-store` 添加源 `HXYerror/bmw-amap-hud` 即可直接在线更新。
+构建产物输出至 `store-packages/dist/mgu-repo/xu-amap-tools/`（包含 `catalog.json`、`xu-amap-hud@0.8.4.tgz`、`xu_amap_hud@0.8.4.tgz`、`xu_amap_hud.png`）。发布到 GitHub Release 后，车机 `mgu-store` 添加源 `HXYerror/bmw-amap-hud` 即可直接在线更新。
 
 ### 3. 同步至 U 盘与本地预览台
 
