@@ -37,6 +37,7 @@ public:
     static bool parseHudTargetSize(const std::string& targets, int& outW, int& outH);
 
     void closeSocket();
+    void forceReconnect();
 
 private:
     bool tryConnect(int64_t nowMs);

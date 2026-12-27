@@ -4,7 +4,7 @@
 
 ---
 
-## 核心特性 (`v0.8.4`)
+## 核心特性 (`v0.8.6` · 待实车测试)
 
 1. **高德导航视觉增强（全屏 & CarPlay 分屏 · 全昼夜自适应）**
    - **全屏 / 分屏三阶段切块识别**：自动区分全屏高德与 CarPlay 分屏仪表盘（左图 + 右上转向卡 + 右下歌词区自动隔离），全昼夜提取转向引导卡、距离数字、多车道箭头栏（含夜间分屏浅灰底车道栏自适应对比度）、绿牌高速出口盾牌及 2D/3D 路口放大示意图。
@@ -21,7 +21,7 @@
 
 3. **原车 SOME/IP 动力遥测与车机原生控制面板**
    - 订阅宝马车机总线实时车速、档位（`D1..D8` / `S` / `M` / `P` / `R`）、发动机转速条、油门开合度与 AutoHold 指示、机油温度/水温及实时 G 值球。
-   - 提供 iDrive 7 原生 RHMI 控制菜单（`xu_amap_hud`），支持在车机屏幕独立开关各 HUD 模块、调节 X/Y 偏移、超速氛围灯联动（另附仅供排障使用的 Debug 异步截屏与日志开关，日常请保持关闭）。
+   - 提供 iDrive 7 原生 RHMI 控制菜单（`xu_amap_hud`），支持在车机屏幕独立开关各 HUD 模块、调节 X/Y 偏移、超速氛围灯联动、**一键全链路自检复原与重启后台服务**（另附仅供排障使用的 Debug 异步截屏与日志开关，默认关闭）。
    - 支持在车机 `mgu-store`「设置 → 来源 → 添加来源」直接填入 `HXYerror/bmw-amap-hud` 在线安装与一键更新。
 
 ---
@@ -66,7 +66,7 @@ make CXX=x86_64-linux-gnu-g++ strip
 python3 store-packages/build_store_repo.py
 ```
 
-构建产物输出至 `store-packages/dist/mgu-repo/xu-amap-tools/`（包含 `catalog.json`、`xu-amap-hud@0.8.4.tgz`、`xu_amap_hud@0.8.4.tgz`、`xu_amap_hud.png`）。发布到 GitHub Release 后，车机 `mgu-store` 添加源 `HXYerror/bmw-amap-hud` 即可直接在线更新。
+构建产物输出至 `store-packages/dist/mgu-repo/xu-amap-tools/`（包含 `catalog.json`、`xu-amap-hud@0.8.6.tgz`、`xu_amap_hud@0.8.6.tgz`、`xu_amap_hud.png`）。发布到 GitHub Release 后，车机 `mgu-store` 添加源 `HXYerror/bmw-amap-hud` 即可直接在线更新。
 
 ### 3. 同步至 U 盘与本地预览台
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Xu Amap CarPlay HUD Control Socket
+
+[Socket]
+# Listening socket for the iDrive 7 HMI app (`xu_amap_hud`).
+# Any connection automatically starts `xu-amap-hud.service` if it is stopped or restarting!
+ListenStream=/dev/shm/xu-amap-hud/ctl.sock
+DirectoryMode=0775
+SocketMode=0660
+SocketGroup=tm_oap_app
+
+[Install]
+WantedBy=sockets.target

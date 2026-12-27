@@ -269,9 +269,33 @@ public:
     int detectedBpp() const { return bpp_; }
     int detectedRawW() const { return rawW_; }
     int detectedRawH() const { return rawH_; }
-    bool detectedSwap() const { return swapRB_; }
-    bool isSwapLocked() const { return swapLocked_; }
-    void setSwapRB(bool v, bool lockIt = true) { swapRB_ = v; if (lockIt) swapLocked_ = true; }
+    bool detectedSwap() const { return true; }
+    uint64_t grabFailCount() const { return totalFail_; }
+    int64_t lastGrabMs() const { return lastGrabElapsedMs_; }
+
+    void resetCountersAndBackoff() {
+        consecutiveFail_ = 0;
+        lastShmGrabMs_ = 0;
+        lastGrabElapsedMs_ = 0;
+        ::unlink("/dev/shm/xu-amap-hud/snap.rgb");
+    }
+
+    // Immediate on-demand diagnostic probe for the One-Click Self-Check & Repair button!
+    bool grabImmediateDiag(std::vector<uint8_t>& outRgba1920, int64_t& outElapsedMs) {
+        int64_t g0 = monoMs();
+        bool ok = grabSingleShmRgb(outRgba1920);
+        int64_t g1 = monoMs();
+        outElapsedMs = g1 - g0;
+        lastGrabElapsedMs_ = outElapsedMs;
+        lastShmGrabMs_ = g1;
+        if (ok) {
+            consecutiveFail_ = 0;
+        } else {
+            consecutiveFail_++;
+            totalFail_++;
+        }
+        return ok;
+    }
 
     void stop() {
         ::unlink("/dev/shm/xu-amap-hud/snap.rgb");
@@ -329,14 +353,13 @@ public:
     // - SINGLE owner of `winston-grabber` on the entire head unit (no second capture daemon ever exists!).
     // - ZERO persistent FIFO pipe -> `winston-grabber` NEVER blocks in `write()` holding a Weston DRM/Wayland buffer!
     // - Adaptive load-aware backoff: backs off automatically if Weston surface grab takes > 180ms (e.g. RVC 360 camera switch).
-    bool pollFrame(int fps, bool activeNavScene, bool reverseGearOrCamera, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
+    bool pollFrame(int fps, bool activeNavScene, bool lowSpeedReverseHint, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
         int effectiveFps = activeNavScene ? std::clamp(fps, 2, 4) : 1;
-        int intervalMs = activeNavScene ? std::max(250, 1000 / std::max(1, effectiveFps)) : 1200;
-        if (reverseGearOrCamera) {
-            // Ultra-gentle 0.5 Hz (`2000ms`) backoff during low-speed Reverse (`R`) / 360 camera:
-            // keeps Weston ~99% idle so APIX3 `NO SIGNAL` is impossible, while NEVER permanently freezing Amap capture
-            // if a SOME/IP reverse attribute ever lags or glitches!
-            intervalMs = std::max(intervalMs, 2000);
+        int intervalMs = activeNavScene ? std::max(250, 1000 / std::max(1, effectiveFps)) : 1100;
+        if (lowSpeedReverseHint) {
+            // Gentle 1.5s probe during low-speed Reverse (`R`) / 360 camera:
+            // keeps Weston ~99% idle so APIX3 `NO SIGNAL` is impossible, while NEVER stopping Amap frame capture!
+            intervalMs = std::max(intervalMs, 1500);
         }
         if (lastGrabElapsedMs_ > 320) {
             intervalMs = std::max(intervalMs, 1500); // Weston busy (e.g. camera / resolution transition) -> yield 1.5s!
@@ -344,7 +367,7 @@ public:
             intervalMs = std::max(intervalMs, 750);
         }
         if (consecutiveFail_ >= 2) {
-            intervalMs = std::max(intervalMs, 2500); // gentle backoff if Weston display is blank/transitioning
+            intervalMs = std::max(intervalMs, 2000); // gentle backoff if Weston display is blank/transitioning
         }
         if (nowMs - lastShmGrabMs_ < intervalMs) return false;
         int64_t g0 = monoMs();
@@ -356,6 +379,7 @@ public:
             consecutiveFail_ = 0;
         } else {
             consecutiveFail_++;
+            totalFail_++;
         }
         return ok;
     }
@@ -384,13 +408,15 @@ private:
 
         int st = 0;
         int waitedMs = 0;
-        while (waitedMs < 1200) {
+        // Real-car `metrics.csv` shows cold-boot / high-load `winston-grabber` occasionally takes `1250..1600ms` (`loadavg > 7`):
+        // allow up to `2200ms` so transient load spikes never prematurely `SIGKILL` a valid frame grab!
+        while (waitedMs < 2200) {
             pid_t r = ::waitpid(c, &st, WNOHANG);
             if (r == c) break;
             ::usleep(5000);
             waitedMs += 5;
         }
-        if (waitedMs >= 1200) {
+        if (waitedMs >= 2200) {
             ::kill(-c, SIGKILL);
             ::waitpid(c, &st, 0);
             ::unlink(shmFile);
@@ -428,16 +454,14 @@ private:
             return false;
         }
 
-        if (detectedBpp == 4 && !swapLocked_) {
-            // Weston/Winston 4-byte raw surface on BMW MGU (`x86_64` little-endian DRM `XRGB8888`/`ARGB8888`)
-            // stores `[B, G, R, 0xFF]` in memory (`swapRB_ = true`), which `amap_hud_debug.log` confirmed!
-            swapRB_ = true;
-        }
+        // Weston/Winston 4-byte raw surface on BMW MGU (`x86_64` little-endian DRM `XRGB8888`/`ARGB8888`)
+        // ALWAYS stores `[B, G, R, 0xFF]` in memory (`swapRB = true` when `detectedBpp == 4`) — NEVER flip or lock to false!
+        const bool swapRB = (detectedBpp == 4);
         // Native 1920x720 zero-copy fast path: identical byte-for-byte to v0.8.0!
         if (srcW == kW && srcH == kH) {
-            convertRawToRgba(rawBuf_.data(), kW, kH, detectedBpp, swapRB_, outRgba);
+            convertRawToRgba(rawBuf_.data(), kW, kH, detectedBpp, swapRB, outRgba);
         } else {
-            convertRawToRgba(rawBuf_.data(), srcW, srcH, detectedBpp, swapRB_, srcRgbaBuf_);
+            convertRawToRgba(rawBuf_.data(), srcW, srcH, detectedBpp, swapRB, srcRgbaBuf_);
             AmapVisionDetector::normalizeRgbaTo1920x720(srcRgbaBuf_.data(), srcW, srcH, outRgba);
         }
         framesRead_++;
@@ -471,9 +495,8 @@ private:
     int rawW_ = kW;
     int rawH_ = kH;
     int bpp_ = 4;
-    bool swapRB_ = true;
-    bool swapLocked_ = false;
     int consecutiveFail_ = 0;
+    uint64_t totalFail_ = 0;
     uint64_t framesRead_ = 0;
     int64_t lastShmGrabMs_ = 0;
     int64_t lastGrabElapsedMs_ = 0;
@@ -482,23 +505,37 @@ private:
     std::vector<uint8_t> rgb24Buf_;
 };
 
-// Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no USB stick is mounted)
-std::string findMountedUsbCapturesDir() {
+// Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no writable USB stick is mounted)
+// Also sets `outUsbState` to `"writable"`, `"readonly"`, or `"none"` so the HMI shows the exact truth!
+std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr) {
+    if (outUsbState) *outUsbState = "none";
     DIR* md = ::opendir("/media");
     if (!md) return {};
     std::string usbDir;
     std::string fallbackDir;
+    bool sawAnyDir = false;
+    bool sawReadOnly = false;
     while (struct dirent* de = ::readdir(md)) {
         if (de->d_name[0] == '.') continue;
         std::string root = std::string("/media/") + de->d_name;
         struct stat rsb{};
         if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
-        if (::access(root.c_str(), W_OK) != 0) continue;
+        sawAnyDir = true;
+        if (::access(root.c_str(), W_OK) != 0) {
+            sawReadOnly = true;
+            continue;
+        }
         std::string cand = root + "/bmw_captures";
         struct stat sb{};
         if (::stat(cand.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            usbDir = cand;
-            break;
+            // Verify real write capability inside `bmw_captures` (catches ExFAT remounted read-only mid-run!)
+            if (::access(cand.c_str(), W_OK) == 0) {
+                usbDir = cand;
+                break;
+            } else {
+                sawReadOnly = true;
+                continue;
+            }
         }
         if (fallbackDir.empty()) fallbackDir = cand;
     }
@@ -506,9 +543,16 @@ std::string findMountedUsbCapturesDir() {
     if (usbDir.empty() && !fallbackDir.empty()) {
         ::mkdir(fallbackDir.c_str(), 0755);
         struct stat sb{};
-        if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
+        if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && ::access(fallbackDir.c_str(), W_OK) == 0) {
             usbDir = fallbackDir;
+        } else if (sawAnyDir) {
+            sawReadOnly = true;
         }
+    }
+    if (outUsbState) {
+        if (!usbDir.empty()) *outUsbState = "writable";
+        else if (sawReadOnly) *outUsbState = "readonly";
+        else *outUsbState = "none";
     }
     return usbDir;
 }
@@ -541,7 +585,7 @@ public:
     void setEnabled(bool en) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!en) {
-            pendingJpg_.clear();
+            pendingRgba_.clear();
             sessionDir_.clear();
             savedFrames_ = 0;
         }
@@ -551,19 +595,15 @@ public:
         if (!rgba1920 || (nowMs - lastEnqueueMs_) < 1000) return false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!pendingJpg_.empty()) {
-                // Previous USB write is still in progress (ExFAT GC stall) -> drop frame immediately, zero stall!
+            if (busy_ || !pendingRgba_.empty()) {
+                // Previous USB write is still in progress (ExFAT GC stall) -> drop frame immediately, zero stall on main thread!
                 return false;
             }
+            pendingRgba_.assign(rgba1920, rgba1920 + (size_t)GrabberStream::kW * GrabberStream::kH * 4);
+            busy_ = true;
         }
-        std::vector<uint8_t> jpg;
-        grabber.encodeJpegToMem(rgba1920, jpg);
-        if (jpg.size() < 1024) return false;
+        (void)grabber;
         lastEnqueueMs_ = nowMs;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pendingJpg_ = std::move(jpg);
-        }
         cv_.notify_one();
         return true;
     }
@@ -574,16 +614,25 @@ public:
 
 private:
     void workerLoop() {
+        GrabberStream localEncoder;
+        std::vector<uint8_t> rgbaLocal;
+        std::vector<uint8_t> jpg;
         while (true) {
-            std::vector<uint8_t> jpg;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this]() { return stop_ || !pendingJpg_.empty(); });
+                cv_.wait(lk, [this]() { return stop_ || !pendingRgba_.empty(); });
                 if (stop_) break;
-                jpg = std::move(pendingJpg_);
-                pendingJpg_.clear();
+                rgbaLocal.swap(pendingRgba_);
+                pendingRgba_.clear();
             }
-            writeOneJpgToUsb(jpg);
+            localEncoder.encodeJpegToMem(rgbaLocal.data(), jpg);
+            if (jpg.size() >= 1024) {
+                writeOneJpgToUsb(jpg);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                busy_ = false;
+            }
         }
     }
 
@@ -642,7 +691,11 @@ private:
         if (FILE* f = std::fopen(tmpPath.c_str(), "wb")) {
             size_t wr = std::fwrite(jpg.data(), 1, jpg.size(), f);
             std::fflush(f);
-            std::fclose(f); // Intentionally NO `fsync()` — lets Linux page cache coalesce ExFAT writes smoothly!
+            // Safe worker-thread `fsync` BEFORE rename: runs 100% on the background thread (main HUD & Weston loop
+            // drops frames via `busy_` without blocking a single microsecond!), preventing 0-byte truncated JPEGs
+            // and ExFAT dirty bits when the car powers off!
+            ::fsync(::fileno(f));
+            std::fclose(f);
             if (wr == jpg.size() && ::rename(tmpPath.c_str(), dstPath.c_str()) == 0) {
                 std::lock_guard<std::mutex> lk(mu_);
                 savedFrames_++;
@@ -656,7 +709,8 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
-    std::vector<uint8_t> pendingJpg_;
+    bool busy_ = false;
+    std::vector<uint8_t> pendingRgba_;
     std::string sessionDir_;
     uint64_t savedFrames_ = 0;
     std::atomic<uint64_t> savedAtomic_{0};
@@ -686,11 +740,27 @@ int lookupGroupGid(const char* groupName) {
 class ControlServer {
 public:
     bool openServer(const char* dirPath, const char* sockPath) {
-        ::mkdir(dirPath, 0770);
+        // Support systemd socket activation (`LISTEN_FDS >= 1` -> `SD_LISTEN_FDS_START == 3`):
+        // When `xu-amap-hud.socket` owns `/dev/shm/xu-amap-hud/ctl.sock`, systemd passes the pre-bound
+        // listening socket at fd 3 so we NEVER unlink the socket and any HMI connection starts the service!
+        const char* listenFdsEnv = ::getenv("LISTEN_FDS");
+        const char* listenPidEnv = ::getenv("LISTEN_PID");
+        if (listenFdsEnv && std::atoi(listenFdsEnv) >= 1 &&
+            (!listenPidEnv || std::atoi(listenPidEnv) == (int)::getpid())) {
+            int fl = ::fcntl(3, F_GETFL, 0);
+            if (fl >= 0) {
+                ::fcntl(3, F_SETFL, fl | O_NONBLOCK);
+                srvFd_ = 3;
+                systemdManaged_ = true;
+                return true;
+            }
+        }
+
+        ::mkdir(dirPath, 0775);
         int gid = lookupGroupGid("tm_oap_app");
         if (gid >= 0) {
             if (::chown(dirPath, 0, (gid_t)gid) == 0) {}
-            ::chmod(dirPath, 02770);
+            ::chmod(dirPath, 02775);
         } else {
             ::chmod(dirPath, 0755);
         }
@@ -722,8 +792,8 @@ public:
 
     ~ControlServer() {
         for (int c : clients_) ::close(c);
-        if (srvFd_ >= 0) ::close(srvFd_);
-        if (!sockPath_.empty()) ::unlink(sockPath_.c_str());
+        if (srvFd_ >= 0 && !systemdManaged_) ::close(srvFd_);
+        if (!sockPath_.empty() && !systemdManaged_) ::unlink(sockPath_.c_str());
     }
 
     template <typename StatusFn, typename CmdHandler>
@@ -789,6 +859,7 @@ private:
     }
 
     int srvFd_ = -1;
+    bool systemdManaged_ = false;
     std::string sockPath_;
     std::vector<int> clients_;
     std::vector<std::string> rxBufs_;
@@ -835,9 +906,12 @@ int main(int argc, char** argv) {
     bool lowMemPaused = false;
     int anonBreachStreak = 0;
     int cpuBreachStreak = 0;
+    std::string lastDiagReport;
+    int64_t restartRequestedAtMs = 0;
     int64_t lastTick1HzMs = 0;
     int64_t lastFlashTickMs = 0;
     int64_t lastWatchdogMs = 0;
+    int64_t lastValidFrameMs = 0;
     int liveSomeipSpeedKmh = -1;
     int64_t liveSomeipSpeedMs = 0;
     int liveSomeipRpm = -1;
@@ -939,7 +1013,12 @@ int main(int argc, char** argv) {
         }
         FILE* lf = std::fopen(logPath.c_str(), "ab");
         if (!lf) return;
-        std::fprintf(lf, "[%lld] bpp=%d swap=%d layer=%s | %s\n",
+        std::time_t wtt = std::time(nullptr);
+        struct tm wtm{};
+        ::localtime_r(&wtt, &wtm);
+        std::fprintf(lf, "[%04d-%02d-%02d %02d:%02d:%02d | %lld] bpp=%d swap=%d layer=%s | %s\n",
+                     wtm.tm_year + 1900, wtm.tm_mon + 1, wtm.tm_mday,
+                     wtm.tm_hour, wtm.tm_min, wtm.tm_sec,
                      (long long)monoMs(), grabber.detectedBpp(), grabber.detectedSwap() ? 1 : 0,
                      hudClient.layerState().c_str(), statusJson.c_str());
         FILE* cf = std::fopen("/run/cluster-render/status.txt", "rb");
@@ -951,6 +1030,7 @@ int main(int argc, char** argv) {
             std::fprintf(lf, "  [cr-status] %.420s\n", sbuf);
         }
         std::fflush(lf);
+        ::fsync(::fileno(lf));
         std::fclose(lf);
     };
 
@@ -1071,7 +1151,8 @@ int main(int argc, char** argv) {
                 }
                 std::fwrite(gforceCsvBuf.data(), 1, gforceCsvBuf.size(), gf);
                 std::fflush(gf);
-                std::fclose(gf); // Intentionally NO `fsync()` on USB ExFAT!
+                ::fsync(::fileno(gf));
+                std::fclose(gf);
                 gforceCsvBuf.clear();
             }
         }
@@ -1111,18 +1192,25 @@ int main(int argc, char** argv) {
             if (c == '"') safeSavedAmb.push_back('\'');
             else if (c != '\n' && c != '\r' && c != '\\') safeSavedAmb.push_back(c);
         }
-        char buf[2560];
+        const char* usbState = "none";
+        findMountedUsbCapturesDir(&usbState);
+        std::string safeDiag;
+        for (char c : lastDiagReport) {
+            if (c == '"' || c == '\\') safeDiag.push_back(' ');
+            else if (c != '\n' && c != '\r') safeDiag.push_back(c);
+        }
+        char buf[3072];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.4\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.6\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
-            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
+            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"usb_state\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
             "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_res\":\"%dx%d\",\"hud_backend\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\",\"hud_layer\":\"%s\","
             "\"scene\":\"%s\",\"turn_dist\":%d,\"lights\":\"%s\",\"cam_limit\":%d,\"cam_dist\":%d,"
             "\"int_active\":%s,\"int_avg\":%d,\"int_rem\":%d,\"ball_over\":%s,"
             "\"car_speed\":%d,\"speed_src\":\"%s\",\"rpm\":%d,\"gear\":\"%s\",\"throttle\":%d,\"brake\":%d,\"autohold\":%s,\"oil_c\":%d,\"coolant_c\":%d,\"lat_mg\":%d,\"lon_mg\":%d,\"overspeed\":%s,"
-            "\"lanes\":%zu,\"frames\":%llu,\"vision_ms\":%.2f,"
-            "\"anon_mb\":%.1f,\"cpu_pct\":%.1f,\"sys_avail_mb\":%.0f,\"paused\":%s}",
+            "\"lanes\":%zu,\"frames\":%llu,\"grab_fail\":%llu,\"grab_ms\":%lld,\"vision_ms\":%.2f,"
+            "\"anon_mb\":%.1f,\"cpu_pct\":%.1f,\"sys_avail_mb\":%.0f,\"paused\":%s,\"diag\":\"%s\"}",
             cfg.enabled ? "true" : "false",
             cfg.showTurnAndLanes ? "true" : "false",
             cfg.showTrafficLight ? "true" : "false",
@@ -1136,6 +1224,7 @@ int main(int argc, char** argv) {
             safeSavedAmb.c_str(),
             cfg.usbScreenshots ? "true" : "false",
             (unsigned long long)usbScreenWriter.savedCount(),
+            usbState,
             cfg.debugLog ? "true" : "false",
             cfg.offsetX, cfg.offsetY, cfg.captureFps,
             grabber.modeName(),
@@ -1168,9 +1257,12 @@ int main(int argc, char** argv) {
             (hudState.overspeedCamera && cfg.showOverspeedFlash) ? "true" : "false",
             hudState.laneBar.lanes.size(),
             (unsigned long long)framesProcessed,
+            (unsigned long long)grabber.grabFailCount(),
+            (long long)grabber.lastGrabMs(),
             lastVisionMs,
             health.selfAnonMb, health.cpuPct1Core, health.sysAvailMb,
-            lowMemPaused ? "true" : "false"
+            lowMemPaused ? "true" : "false",
+            safeDiag.c_str()
         );
         return std::string(buf);
     };
@@ -1192,43 +1284,29 @@ int main(int argc, char** argv) {
         lastActiveHudW = curHudW;
         lastActiveHudH = curHudH;
 
-        // 1. Watchdog check every 1000ms (zero false positives)
+        // 1. Health sampling & gentle low-memory pause (NEVER permanently self-terminate with exit 99!)
+        //    If RssAnon ever leaks > 180 MB for 5s, exit(1) so systemd `Restart=on-failure` cleanly respawns us in 4s!
         if (now - lastWatchdogMs >= 1000) {
             lastWatchdogMs = now;
             health = guard.sample(grabber.childPid(), now);
+            (void)cpuBreachStreak;
 
-            if (health.selfAnonMb > 160.0) {
-                if (++anonBreachStreak >= 3) {
-                    std::fprintf(stderr, "Resource guard stop: RssAnon %.1f MB > 160 MB\n", health.selfAnonMb);
+            if (health.selfAnonMb > 180.0) {
+                if (++anonBreachStreak >= 5) {
+                    std::fprintf(stderr, "Memory leak restart: RssAnon %.1f MB > 180 MB\n", health.selfAnonMb);
                     maybeSampleAndFlushGforceUsb(monoMs(), true);
+                    usbScreenWriter.shutdown();
                     hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
                     grabber.stop();
-                    return 99;
+                    return 1; // systemd `Restart=on-failure` restarts cleanly in 4s!
                 }
             } else {
                 anonBreachStreak = 0;
             }
 
-            if (health.cpuPct1Core > 65.0) {
-                if (++cpuBreachStreak >= 10) {
-                    std::fprintf(stderr, "Resource guard stop: CPU %.1f%% > 65%% for 10s\n", health.cpuPct1Core);
-                    maybeSampleAndFlushGforceUsb(monoMs(), true);
-                    hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
-                    grabber.stop();
-                    return 99;
-                }
-            } else {
-                cpuBreachStreak = 0;
-            }
-
-            if (health.sysAvailMb < 100.0) {
-                maybeSampleAndFlushGforceUsb(monoMs(), true);
-                hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
-                grabber.stop();
-                return 99;
-            } else if (health.sysAvailMb < 200.0) {
+            if (health.sysAvailMb < 140.0) {
                 lowMemPaused = true;
-            } else if (lowMemPaused && health.sysAvailMb >= 260.0) {
+            } else if (lowMemPaused && health.sysAvailMb >= 200.0) {
                 lowMemPaused = false;
             }
         }
@@ -1238,15 +1316,51 @@ int main(int argc, char** argv) {
         bool powertrainChanged = false;
         ctl.pollClients(buildStatusJson, [&](const std::string& line) {
             std::string cmd = getJsonStr(line, "cmd");
-            if (cmd == "toggle_enabled") { cfg.enabled = !cfg.enabled; cfgDirty = true; }
-            else if (cmd == "toggle_turn") { cfg.showTurnAndLanes = !cfg.showTurnAndLanes; cfgDirty = true; }
-            else if (cmd == "toggle_light") { cfg.showTrafficLight = !cfg.showTrafficLight; cfgDirty = true; }
-            else if (cmd == "toggle_cam") { cfg.showSpeedCamera = !cfg.showSpeedCamera; cfgDirty = true; }
-            else if (cmd == "toggle_overspeed") { cfg.showOverspeedFlash = !cfg.showOverspeedFlash; cfgDirty = true; }
-            else if (cmd == "toggle_tach") { cfg.showTachAndGear = !cfg.showTachAndGear; cfgDirty = true; powertrainChanged = true; }
-            else if (cmd == "toggle_pedals") { cfg.showPedals = !cfg.showPedals; cfgDirty = true; powertrainChanged = true; }
-            else if (cmd == "toggle_temps") { cfg.showTemps = !cfg.showTemps; cfgDirty = true; powertrainChanged = true; }
-            else if (cmd == "toggle_ambient") { cfg.ambientSync = !cfg.ambientSync; cfgDirty = true; }
+            if (cmd == "toggle_enabled") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.enabled = (v == 0 || v == 1) ? (v == 1) : !cfg.enabled;
+                cfgDirty = true;
+            }
+            else if (cmd == "toggle_turn") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showTurnAndLanes = (v == 0 || v == 1) ? (v == 1) : !cfg.showTurnAndLanes;
+                cfgDirty = true;
+            }
+            else if (cmd == "toggle_light") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showTrafficLight = (v == 0 || v == 1) ? (v == 1) : !cfg.showTrafficLight;
+                cfgDirty = true;
+            }
+            else if (cmd == "toggle_cam") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showSpeedCamera = (v == 0 || v == 1) ? (v == 1) : !cfg.showSpeedCamera;
+                cfgDirty = true;
+            }
+            else if (cmd == "toggle_overspeed") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showOverspeedFlash = (v == 0 || v == 1) ? (v == 1) : !cfg.showOverspeedFlash;
+                cfgDirty = true;
+            }
+            else if (cmd == "toggle_tach") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showTachAndGear = (v == 0 || v == 1) ? (v == 1) : !cfg.showTachAndGear;
+                cfgDirty = true; powertrainChanged = true;
+            }
+            else if (cmd == "toggle_pedals") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showPedals = (v == 0 || v == 1) ? (v == 1) : !cfg.showPedals;
+                cfgDirty = true; powertrainChanged = true;
+            }
+            else if (cmd == "toggle_temps") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.showTemps = (v == 0 || v == 1) ? (v == 1) : !cfg.showTemps;
+                cfgDirty = true; powertrainChanged = true;
+            }
+            else if (cmd == "toggle_ambient") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.ambientSync = (v == 0 || v == 1) ? (v == 1) : !cfg.ambientSync;
+                cfgDirty = true;
+            }
             else if (cmd == "save_ambient") {
                 std::string data = getJsonStr(line, "data");
                 if (!data.empty() && data.size() < 900 && data != savedAmbientJson) {
@@ -1266,11 +1380,19 @@ int main(int argc, char** argv) {
                 ::unlink(ambientBackupPath.c_str());
             }
             else if (cmd == "toggle_screenshots") {
-                cfg.usbScreenshots = !cfg.usbScreenshots;
+                int v = getJsonInt(line, "val", -1);
+                cfg.usbScreenshots = (v == 0 || v == 1) ? (v == 1) : !cfg.usbScreenshots;
                 usbScreenWriter.setEnabled(cfg.usbScreenshots);
                 cfgDirty = true;
             }
-            else if (cmd == "toggle_log") { cfg.debugLog = !cfg.debugLog; cfgDirty = true; }
+            else if (cmd == "toggle_log") {
+                int v = getJsonInt(line, "val", -1);
+                cfg.debugLog = (v == 0 || v == 1) ? (v == 1) : !cfg.debugLog;
+                cfgDirty = true;
+                if (cfg.debugLog) {
+                    appendUsbDiagLog(buildStatusJson());
+                }
+            }
             else if (cmd == "car_speed") {
                 int sp = getJsonInt(line, "kmh", -1);
                 if (sp >= 0 && sp <= 330) {
@@ -1349,6 +1471,77 @@ int main(int argc, char** argv) {
             } else if (cmd == "demo") {
                 demoUntilMs = now + 15000;
                 ctl.broadcast(buildStatusJson());
+            } else if (cmd == "self_heal") {
+                // One-Click Self-Check & State Recovery:
+                // 1) Force enable HUD & clear all transient/stuck latches (`lowMemPaused`, reverse hint, tracker, grabber backoff)
+                cfg.enabled = true;
+                cfgDirty = true;
+                lowMemPaused = false;
+                anonBreachStreak = 0;
+                liveReverseEnteredMs = 0;
+                if (liveSomeipGear[0] == 'R') liveSomeipGear[0] = '\0';
+                grabber.resetCountersAndBackoff();
+                tracker.reset();
+                hudState = {};
+                lastTurn = {};
+                lastTurnLanes = {};
+
+                // 2) Force drop & reconnect `cluster-render` HUD layer cleanly so slot 0x323 re-subscribes from scratch
+                hudClient.forceReconnect();
+                hudClient.tick(monoMs());
+                wasHudConnected = false;
+
+                // 3) Run an immediate live `winston-grabber` + vision + USB health self-test!
+                int64_t probeMs = 0;
+                bool grabOk = grabber.grabImmediateDiag(rgba1920, probeMs);
+                const char* probeScene = "抓帧失败";
+                if (grabOk && rgba1920.size() == (size_t)1920 * 720 * 4) {
+                    lastValidFrameMs = monoMs();
+                    lastRaw = detector.analyzeRGBA(rgba1920.data(), 1920, 720, getFreshSomeipSpeed(now) >= 0);
+                    lastVisionMs = lastRaw.elapsedMicros / 1000.0;
+                    hudState = tracker.update(lastRaw, monoMs(), getFreshSomeipSpeed(now), true);
+                    framesProcessed++;
+                    const char* sn[] = {"非高德", "高德待机", "高德巡航", "高德导航"};
+                    probeScene = sn[(int)lastRaw.mode];
+                }
+                const char* usbSt = "none";
+                findMountedUsbCapturesDir(&usbSt);
+                const char* usbCn = (std::strcmp(usbSt, "writable") == 0) ? "可写正常"
+                                  : (std::strcmp(usbSt, "readonly") == 0) ? "只读损坏(需电脑修复)" : "未插U盘";
+
+                std::time_t tnow = std::time(nullptr);
+                struct tm tmv{};
+                ::localtime_r(&tnow, &tmv);
+                char dmsg[320];
+                std::snprintf(
+                    dmsg, sizeof(dmsg),
+                    "[%02d:%02d:%02d 自检复原完成] 抓屏:%s(%dx%d %lldms) | 识别:%s(%.2fms) | HUD层:%s | U盘:%s",
+                    tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                    grabOk ? "正常" : "失败",
+                    grabber.detectedRawW(), grabber.detectedRawH(), (long long)probeMs,
+                    probeScene, lastVisionMs,
+                    hudClient.isConnected() ? hudClient.hudTargetState().c_str() : "重连中",
+                    usbCn
+                );
+                lastDiagReport = dmsg;
+                demoUntilMs = monoMs() + 8000; // Flash 8s test pattern if not currently in Amap so user visually confirms HUD works!
+                if (cfg.debugLog) {
+                    appendUsbDiagLog(buildStatusJson());
+                }
+                ctl.broadcast(buildStatusJson());
+            } else if (cmd == "restart_service") {
+                // Hard Daemon Process Restart:
+                // Flush state & logs, broadcast notice, and exit cleanly; systemd (`Restart=always`, `RestartSec=2` +
+                // `xu-amap-hud.socket` persistent `/dev/shm/xu-amap-hud/ctl.sock`) respawns a fresh process immediately!
+                cfg.enabled = true;
+                saveConfig(configPath, cfg);
+                lastDiagReport = "正在重启后台守护进程 (约2秒自动重连恢复)...";
+                std::string rstStatus = buildStatusJson();
+                if (cfg.debugLog) {
+                    appendUsbDiagLog(rstStatus);
+                }
+                ctl.broadcast(rstStatus);
+                restartRequestedAtMs = monoMs();
             } else if (cmd == "status") {
                 ctl.broadcast(buildStatusJson());
             }
@@ -1364,6 +1557,14 @@ int main(int argc, char** argv) {
                 hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
             }
             ctl.broadcast(buildStatusJson());
+        }
+
+        if (restartRequestedAtMs > 0 && (monoMs() - restartRequestedAtMs) >= 120) {
+            maybeSampleAndFlushGforceUsb(monoMs(), true);
+            usbScreenWriter.shutdown();
+            hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
+            grabber.stop();
+            return 1; // Triggers systemd `Restart=always` clean respawn!
         }
 
         if (!cfg.enabled || lowMemPaused) {
@@ -1383,41 +1584,33 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        // 3. Poll non-blocking one-shot SHM frame (4fps when CarPlay Amap is active, 1.2s idle probe otherwise, 0.5Hz gentle backoff in low-speed Reverse)
+        // 3. Poll non-blocking one-shot SHM frame:
+        //    NEVER disable or wipe `hudState` based on SOME/IP gear signals (360 camera / BMW native screens naturally
+        //    return `SceneMode::NotAmap` on the very next frame anyway, so Amap vision can NEVER get stuck on a stale `R` flag!).
         int extSpeed = getFreshSomeipSpeed(now);
         bool activeNavScene = (hudState.mode == SceneMode::AmapNavigating || hudState.mode == SceneMode::AmapCruise);
-        bool inReverseGear = (liveSomeipGear[0] == 'R' &&
-                              (now - liveSomeipGearMs) <= 8000 &&
-                              (liveReverseEnteredMs > 0 && (now - liveReverseEnteredMs) <= 45000) &&
-                              (extSpeed < 0 || extSpeed <= 15));
-        if (inReverseGear && hudState.visible && (now - liveReverseEnteredMs) <= 2200) {
-            // Driver just shifted into Reverse (`R` / 360 camera) -> hide stale nav HUD immediately;
-            // gentle 0.5Hz probe will restore Amap automatically as soon as CarPlay returns to screen!
+        bool lowSpeedReverseHint = (liveSomeipGear[0] == 'R' &&
+                                    (now - liveSomeipGearMs) <= 6000 &&
+                                    (liveReverseEnteredMs > 0 && (now - liveReverseEnteredMs) <= 15000) &&
+                                    (extSpeed < 0 || extSpeed <= 12));
+        uint64_t prevFailCnt = grabber.grabFailCount();
+        bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, lowSpeedReverseHint, rgba1920, now);
+        bool needHudRender = false;
+
+        if (!gotNewFrame && grabber.grabFailCount() > prevFailCnt &&
+            hudState.visible && (now - lastValidFrameMs) >= 6000) {
+            // `winston-grabber` failed continuously for >= 6s -> clear stale Amap overlay cleanly while keeping RPM/Gear Zone C!
             tracker.reset();
             hudState = {};
             lastTurn = {};
             lastTurnLanes = {};
-            hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
+            fillFreshPowertrain(hudState, now);
+            needHudRender = true;
         }
-        bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, inReverseGear, rgba1920, now);
-        bool needHudRender = false;
 
         if (gotNewFrame && rgba1920.size() == (size_t)1920 * 720 * 4) {
+            lastValidFrameMs = now;
             lastRaw = detector.analyzeRGBA(rgba1920.data(), 1920, 720, extSpeed >= 0);
-            if (lastRaw.mode != SceneMode::NotAmap) {
-                grabber.setSwapRB(grabber.detectedSwap(), true);
-            } else if (!grabber.isSwapLocked() && lastRaw.elapsedMicros >= 10.0) {
-                // `elapsedMicros >= 10us` means `hasCarPlayLeftDock` passed (CarPlay is on screen!),
-                // so test R<->B swapped buffer once in case a future firmware outputs RGBA instead of BGRA!
-                std::vector<uint8_t> altRgba = rgba1920;
-                for (size_t i = 0; i < altRgba.size(); i += 4) std::swap(altRgba[i], altRgba[i + 2]);
-                FramePerception altFp = detector.analyzeRGBA(altRgba.data(), 1920, 720);
-                if (altFp.mode != SceneMode::NotAmap) {
-                    grabber.setSwapRB(!grabber.detectedSwap(), true);
-                    rgba1920.swap(altRgba);
-                    lastRaw = std::move(altFp);
-                }
-            }
             if (cfg.usbScreenshots) {
                 usbScreenWriter.tryEnqueueFrame(grabber, rgba1920.data(), now);
             }
@@ -1568,8 +1761,10 @@ int main(int argc, char** argv) {
         if (now - lastUsbLogMs >= 2000) {
             lastUsbLogMs = now;
             maybeDumpSomeipInterfacesToUsb();
+            std::string curStatus = buildStatusJson();
+            ctl.broadcast(curStatus);
             if (cfg.debugLog) {
-                appendUsbDiagLog(buildStatusJson());
+                appendUsbDiagLog(curStatus);
             }
         }
 

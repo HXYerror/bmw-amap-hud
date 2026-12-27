@@ -2,8 +2,8 @@
 """
 Builds the installable `mgu-store` catalog repository (`dist/mgu-repo/xu-amap-tools/`)
 containing the unified single-plugin Amap CarPlay HUD Enhancer:
-  - `xu-amap-hud@0.8.4.tgz` (C++17 HUD engine with built-in optional async USB screenshot switch, default OFF)
-  - `xu_amap_hud@0.8.4.tgz` (iDrive 7 HMI settings & SOME/IP telemetry bridge)
+  - `xu-amap-hud@0.8.5.tgz` (C++17 HUD engine with built-in optional async USB screenshot switch, default OFF)
+  - `xu_amap_hud@0.8.5.tgz` (iDrive 7 HMI settings & SOME/IP telemetry bridge)
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACK_MTIME = 1792281600
 
-HUD_VERSION = "0.8.4"
+HUD_VERSION = "0.8.6"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 
@@ -247,7 +247,9 @@ def make_common_manifest_and_permissions() -> tuple[dict, dict]:
 
 def build_hud_tool_package(out_dir: Path) -> dict:
     bin_bytes = (ROOT / "xu-amap-hud" / "files" / "xu-amap-hud-daemon").read_bytes()
+    sync_js_bytes = (ROOT / "xu-amap-hud" / "files" / "sync_origin.js").read_bytes()
     unit_bytes = (ROOT / "xu-amap-hud" / "units" / "xu-amap-hud.service").read_bytes()
+    sock_bytes = (ROOT / "xu-amap-hud" / "units" / "xu-amap-hud.socket").read_bytes()
 
     component = {
         "id": HUD_TOOL_ID,
@@ -260,12 +262,24 @@ def build_hud_tool_package(out_dir: Path) -> dict:
                 "path": "xu-amap-hud-daemon",
                 "mode": "0755",
                 "sha256": sha256_bytes(bin_bytes),
-            }
+            },
+            {
+                "path": "sync_origin.js",
+                "mode": "0644",
+                "sha256": sha256_bytes(sync_js_bytes),
+            },
         ],
-        "units": [{"name": "xu-amap-hud.service"}],
-        "enable": [{"unit": "xu-amap-hud.service", "target": "multi-user.target"}],
+        "units": [
+            {"name": "xu-amap-hud.socket"},
+            {"name": "xu-amap-hud.service"},
+        ],
+        "enable": [
+            {"unit": "xu-amap-hud.socket", "target": "sockets.target"},
+            {"unit": "xu-amap-hud.service", "target": "multi-user.target"},
+        ],
         "recmgr": ["xu-amap-hud"],
         "restart": ["xu-amap-hud.service"],
+        "activate": ["node", "sync_origin.js"],
         "mguHmi": ["ID7", "ID8"],
     }
     comp_bytes = (json.dumps(component, indent=2) + "\n").encode("utf-8")
@@ -276,6 +290,8 @@ def build_hud_tool_package(out_dir: Path) -> dict:
         [
             ("component.json", comp_bytes, 0o644),
             ("files/xu-amap-hud-daemon", bin_bytes, 0o755),
+            ("files/sync_origin.js", sync_js_bytes, 0o644),
+            ("units/xu-amap-hud.socket", sock_bytes, 0o644),
             ("units/xu-amap-hud.service", unit_bytes, 0o644),
         ],
     )
@@ -350,10 +366,10 @@ def build_oap_app_package(
         "private": False,
         "main": "javascript/runner.js",
         "oapAppSettings": {
-            "maxDiskUsage": 8388608,
-            "cpuLimit": 25,
-            "memoryThresholdKB": 98304,
-            "priority": "PRIO_LOW",
+            "maxDiskUsage": 16777216,
+            "cpuLimit": 50,
+            "memoryThresholdKB": 153600,
+            "priority": "PRIO_MEDIUM",
             "visibility": "FOREGROUND",
             "latencyClass": "FOREGROUND",
             "loggingId": logging_id,
@@ -541,10 +557,11 @@ def main() -> None:
         "components": [hud_tool, hud_app],
     }
     (repo_out / "catalog.json").write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (repo_out / "mgu-copy.json").write_text(
-        json.dumps({"copyOf": "github:HXYerror/bmw-amap-hud"}, separators=(",", ":")) + "\n",
-        encoding="utf-8",
-    )
+    # NOTE: Do NOT write mgu-copy.json unless the user has added the GitHub source in mgu-store!
+    # When mgu-copy.json points to a GitHub repo that is NOT in /var/opt/mgu-updater/sources.json,
+    # mgu-updater records origin as github:<owner>/<repo> on install, and on the next USB insert
+    # fails to match that origin back to the USB source -> treats the installed OAP app as an
+    # originless unmanaged app and blocks updates with "无法安装" ("xu_amap_hud is already installed").
     print(f"Built mgu-store USB repository in: {repo_out}")
     for f in sorted(repo_out.iterdir()):
         print(f"  - {f.name} ({f.stat().st_size} bytes)")

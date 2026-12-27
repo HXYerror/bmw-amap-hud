@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.4 (全昼夜分屏多车道 · 单引擎防黑屏版)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.6 (多特征稳定识别 · 严选开关状态同步)", "type": "Text" } }
           ]
         },
         "21": {
@@ -211,6 +211,39 @@
           },
           "rows": [
             { "Text": { "value": "性能指标: —", "type": "Text" } }
+          ]
+        },
+        "36": {
+          "type": "button",
+          "name": "xahSelfHeal",
+          "properties": {
+            "Visible": { "value": 1, "type": "UInt" },
+            "Focusable": { "value": 3, "type": "UInt" }
+          },
+          "rows": [
+            { "Text": { "value": "⚡ 一键自检并复原状态 (重置抓屏/识别/挡位/重连HUD图层)", "type": "Text" } }
+          ]
+        },
+        "37": {
+          "type": "button",
+          "name": "xahRestartSvc",
+          "properties": {
+            "Visible": { "value": 1, "type": "UInt" },
+            "Focusable": { "value": 3, "type": "UInt" }
+          },
+          "rows": [
+            { "Text": { "value": "🔄 重启后台 HUD 守护服务 + 重连车辆总线桥接", "type": "Text" } }
+          ]
+        },
+        "38": {
+          "type": "label",
+          "name": "xahDiagInfo",
+          "properties": {
+            "Visible": { "value": 1, "type": "UInt" },
+            "Focusable": { "value": 0, "type": "UInt" }
+          },
+          "rows": [
+            { "Text": { "value": "自检报告: 点击上方「一键自检并复原状态」可随时检查抓屏、识别、HUD图层与U盘状态", "type": "Text" } }
           ]
         },
         "40": {

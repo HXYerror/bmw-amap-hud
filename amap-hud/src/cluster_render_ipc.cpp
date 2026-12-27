@@ -90,6 +90,14 @@ void ClusterRenderClient::closeSocket() {
     layerState_ = "idle";
 }
 
+void ClusterRenderClient::forceReconnect() {
+    if (fd_ >= 0 && layerCreated_) {
+        sendJson("{\"op\":\"drop\",\"ref\":1}");
+    }
+    closeSocket();
+    lastConnectAttemptMs_ = 0; // Allow immediate reconnect on the very next `tick()`!
+}
+
 bool ClusterRenderClient::tryConnect(int64_t nowMs) {
     if (fd_ >= 0) return true;
     if (nowMs - lastConnectAttemptMs_ < 1000) return false;
@@ -212,7 +220,11 @@ void ClusterRenderClient::handleJsonEvent(const std::string& json) {
             }
         }
     } else if (ev == "layer") {
+        std::string prevSt = layerState_;
         layerState_ = extractJsonStr(json, "state");
+        if (layerState_ == "shown" && prevSt != "shown") {
+            needFullUpload_ = true;
+        }
     } else if (ev == "quarantine") {
         hudTargetState_ = "quarantined";
     }

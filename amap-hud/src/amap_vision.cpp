@@ -42,11 +42,12 @@ inline bool isLightTurnCard(Pixel p) {
 }
 
 inline bool isSplitLightCardBg(Pixel p) {
-    // Daytime CarPlay split-screen frosted turn card + grey lane tray:
-    // Covers cool pearl-white (`242,244,248`) AND warm champagne frosted wallpaper (`196..245, 182..234, 171..228`)!
+    // Daytime CarPlay split-screen frosted turn card + grey lane tray (wallpaper-agnostic!):
+    // Covers cool pearl-white (`242,244,248`), warm champagne (`216,202,191`), AND saturated iOS daytime wallpapers
+    // (sky-blue `175,205,238`, coral `236,192,178`, mint/teal `172,218,212`, lavender `198,185,236`, slate `152,158,168`)!
     int mx = std::max({p.r, p.g, p.b});
     int mn = std::min({p.r, p.g, p.b});
-    return lumOf(p) >= 165 && mn >= 145 && (mx - mn) <= 45;
+    return lumOf(p) >= 145 && mn >= 115 && (mx - mn) <= 85;
 }
 
 inline bool isSplitDarkCardBg(Pixel p) {
@@ -245,43 +246,48 @@ bool hasCarPlayLeftDock(const uint8_t* rgba, int w, int h) {
         }
     }
 
-    // 2) Reject BMW native iDrive / 360 camera / parking screens:
-    //    BMW native screens ALWAYS have a pitch-black top status bar across `y = 18` (`lum <= 18`) AND a horizontal white/orange
-    //    header divider at `y = 74..82` (or NO CarPlay clock/5G/app icons inside `x = 18..96`)!
-    //    In contrast, deep-night CarPlay Amap can have a dark night sky at `y = 18`, while CarPlay's left pill dock ALWAYS has
-    //    crisp bright status clock (`y = 40..72`) + colorful app icons (`y = 210..480`) AND NO full-width BMW status bar!
+    // 2) Reject BMW native iDrive / 360 camera / parking screens ONLY when genuinely BMW native UI:
+    //    BMW native screens have a pitch-black top status bar across `y = 18` (`lum <= 18`), NO CarPlay left pill dock seam
+    //    at `x = 154..158` (10.25") or `x = 118..124` (12.3"), and NO CarPlay clock/status glyphs inside `[20..116, 30..76]`.
+    //    NEVER veto based on top-right map brightness or colorful app icon saturation!
+    auto verifyDarkCarPlayDock = [&]() -> bool {
+        int cpClockInk = 0, cpDockIconInk = 0, cpDockSeam = 0;
+        for (int y = 30; y <= 78; y += 3) {
+            for (int x = 20; x <= 116; x += 4) {
+                if (lumOf(getPx(rgba, w, x, y)) >= 155) cpClockInk++;
+            }
+        }
+        for (int y = 195; y <= 515; y += 8) {
+            for (int x = 26; x <= 106; x += 8) {
+                Pixel p = getPx(rgba, w, x, y);
+                int mx = std::max({p.r, p.g, p.b});
+                int sat = mx - std::min({p.r, p.g, p.b});
+                if ((sat >= 50 && mx >= 120) || mx >= 185) cpDockIconInk++;
+            }
+        }
+        for (int y = 96; y <= 624; y += 24) {
+            int d1025 = std::abs(lumOf(getPx(rgba, w, 146, y)) - lumOf(getPx(rgba, w, 162, y)));
+            int d123  = std::abs(lumOf(getPx(rgba, w, 112, y)) - lumOf(getPx(rgba, w, 128, y)));
+            if (d1025 >= 8 || d123 >= 8) cpDockSeam++;
+        }
+        return (darkDock1025 >= 20 || darkDock123 >= 20 || frosted1025 >= 18 || frosted123 >= 18) &&
+               (cpClockInk >= 8 || cpDockSeam >= 8) && cpDockIconInk >= 8;
+    };
+
     int bmwTopBlack = 0;
     for (int x = 200; x <= 1600; x += 50) {
         if (lumOf(getPx(rgba, w, x, 18)) <= 18) bmwTopBlack++;
     }
     if (bmwTopBlack >= 24) {
-        // Check if this is genuinely CarPlay with a dark night sky (bright CarPlay clock at top-left + colorful CarPlay app icons,
-        // and NO BMW native top-right status icons at `x = 1650..1890, y = 26..56`):
-        int cpClockInk = 0, cpColorApp = 0, bmwTopRightUi = 0;
-        for (int y = 34; y <= 76; y += 3) {
-            for (int x = 24; x <= 112; x += 4) {
-                if (lumOf(getPx(rgba, w, x, y)) >= 175) cpClockInk++;
-            }
-        }
-        for (int y = 200; y <= 500; y += 8) {
-            for (int x = 28; x <= 102; x += 8) {
-                Pixel p = getPx(rgba, w, x, y);
-                int sat = std::max({p.r, p.g, p.b}) - std::min({p.r, p.g, p.b});
-                if (sat >= 85 && std::max({p.r, p.g, p.b}) >= 165) cpColorApp++;
-            }
-        }
-        for (int y = 24; y <= 58; y += 4) {
-            for (int x = 1620; x <= 1895; x += 8) {
-                if (lumOf(getPx(rgba, w, x, y)) >= 165) bmwTopRightUi++;
-            }
-        }
-        bool genuineNightCarPlay = (darkDock1025 >= 24 || darkDock123 >= 24) &&
-                                   cpClockInk >= 14 && cpColorApp >= 18 && bmwTopRightUi <= 10;
-        if (!genuineNightCarPlay) return false;
-        return true;
+        return verifyDarkCarPlayDock();
     }
 
-    return frosted1025 >= 22 || frosted123 >= 22;
+    // IMPORTANT: Even when `bmwTopBlack < 24` (e.g. CarPlay turn card or dusk/night map sky has `lum = 20..38`),
+    // CarPlay's pure-black night wallpaper dock has `lum = 12..19 < 20`, so `frosted1025` is 0 while `darkDock1025 >= 22`!
+    // Always accept `darkDock1025` / `darkDock123` when `verifyDarkCarPlayDock()` confirms CarPlay's clock + app icons!
+    if (frosted1025 >= 22 || frosted123 >= 22) return true;
+    if (darkDock1025 >= 20 || darkDock123 >= 20) return verifyDarkCarPlayDock();
+    return false;
 }
 
 struct DetectedSceneMeta {
@@ -344,19 +350,31 @@ bool analyzeIsolatedSplitTurnCardTile(
         return std::abs((int)a.r - (int)b.r) + std::abs((int)a.g - (int)b.g) + std::abs((int)a.b - (int)b.b);
     };
 
-    // 2) Compute per-column local frosted background luminance (`colBg[x]`) from the clean top card margin (`y = 30, 36`):
-    //    Handles warm champagne daytime blur (`216,202,191`), pearl-white (`242,244,248`), AND night frosted indigo (`43,46,67`)!
-    int lightBgVotes = 0, darkBgVotes = 0, bgSamples = 0;
-    for (int y : {32, 44, 60}) {
+    // 2) Compute per-column local frosted background luminance (`colBg[x]`) from clean card margins (`y = 28..38` & `274..332`),
+    //    covers ANY CarPlay wallpaper tint (warm champagne, pearl-white, dark obsidian, indigo, teal, or medium-grey sunset blur!):
+    int lightBgVotes = 0, darkBgVotes = 0, bgSamples = 0, lumSum = 0;
+    for (int y : {30, 38, 52}) {
         for (int x = tileX0 + 135; x <= tileX1 - 36; x += 16) {
             Pixel p = getPx(rgba, w, x, y);
             bgSamples++;
+            lumSum += lumOf(p);
             if (isSplitLightCardBg(p)) lightBgVotes++;
             else if (isSplitDarkCardBg(p)) darkBgVotes++;
         }
     }
-    const bool darkInk = (bgSamples > 0 && lightBgVotes * 100 >= bgSamples * 55);
-    if (!darkInk && (bgSamples == 0 || darkBgVotes * 100 < bgSamples * 50)) return false;
+    const int avgTopLum = (bgSamples > 0) ? (lumSum / bgSamples) : 0;
+    bool darkInk = (bgSamples > 0 && lightBgVotes * 100 >= bgSamples * 48);
+    if (!darkInk && (bgSamples == 0 || darkBgVotes * 100 < bgSamples * 45)) {
+        // Wallpaper-agnostic luminance fallback: any bright frosted card (`avgTopLum >= 145`) uses dark glyphs (`darkInk = true`),
+        // and any dark frosted card (`avgTopLum <= 130`) uses white glyphs (`darkInk = false`) — verified downstream by arrow + distance + text checks!
+        if (avgTopLum >= 145) {
+            darkInk = true;
+        } else if (avgTopLum <= 130 && bgSamples > 0) {
+            darkInk = false;
+        } else {
+            return false;
+        }
+    }
 
     int colBg[760] = {};
     const int spanW = std::min(758, tileX1 - tileX0 + 1);
@@ -380,6 +398,11 @@ bool analyzeIsolatedSplitTurnCardTile(
         }
     };
     auto isGreenExit = [&](Pixel p) -> bool {
+        if (darkInk) {
+            // On daytime cards, highway exit badges (`出口 27`) are saturated green with dark red (`R <= 90, G - R >= 52`),
+            // never pale mint/teal frosted background (`172, 218, 212`)!
+            return p.g >= 115 && p.r <= 95 && (int)p.g - (int)p.r >= 52 && (int)p.g >= (int)p.b + 12;
+        }
         return p.g >= 95 && (int)p.g - (int)p.r >= 38 && (int)p.g >= (int)p.b - 12;
     };
 
@@ -700,6 +723,10 @@ bool AmapVisionDetector::detectCarPlaySplitDashboardLayout(const uint8_t* rgba19
 
 namespace {
 
+int readTurnCardDistanceMeters(const uint8_t* rgba, int w, int h, SceneMode mode, bool navTopButtonsOpen,
+                               int cardTopY = 0, int cardLeftX = 160, int cardRightX = 804, bool darkInk = false,
+                               bool isCompact123 = false, bool isSplitNav = false, bool splitHasLaneBar = true);
+
 SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta) {
     meta = {};
     if (w != 1920 || h != 720) return SceneMode::NotAmap;
@@ -931,24 +958,56 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
             if (greenJuncPts < 6) return false;
         }
 
-        // Strict card-boundary gate for daytime pearl-white (`lightCard`) so bright map/sky NEVER false-triggers:
+        // Multi-signal card verification for daytime pearl-white (`lightCard`) — NO single-feature veto on watermark!
+        // Accepts when watermark is present OR when genuine Amap navigation cues (speedometer ball / green route / crisp card box + distance digits) match:
         if (lightCard) {
-            if (!navWatermark) return false;
             int rightBorderSteps = 0, bottomBorderSteps = 0;
             for (int y = yTop + 24; y <= std::min(h - 2, yTop + 132); y += 18) {
                 Pixel inP = getPx(rgba, w, std::max(0, spanR - 6), y);
                 Pixel outP = getPx(rgba, w, std::min(w - 1, spanR + 14), y);
                 int diff = std::abs((int)inP.r - outP.r) + std::abs((int)inP.g - outP.g) + std::abs((int)inP.b - outP.b);
-                if (diff >= 26) rightBorderSteps++;
+                if (diff >= 24) rightBorderSteps++;
             }
             for (int k = 1; k <= 5; ++k) {
                 int bx = spanL + ((spanR - spanL) * k) / 6;
                 Pixel inP = getPx(rgba, w, bx, std::max(0, lastCardY - 6));
                 Pixel outP = getPx(rgba, w, bx, std::min(h - 1, lastCardY + 14));
                 int diff = std::abs((int)inP.r - outP.r) + std::abs((int)inP.g - outP.g) + std::abs((int)inP.b - outP.b);
-                if (diff >= 26) bottomBorderSteps++;
+                if (diff >= 24) bottomBorderSteps++;
             }
             if (rightBorderSteps < 4 || bottomBorderSteps < 3) return false;
+
+            if (!navWatermark) {
+                // Verify multi-signal Amap navigation cues without requiring the bottom-left watermark:
+                //   Signal A: Speedometer ball at `(898, 92)` (10.25") or `(768, 92)` (12.3")
+                //   Signal B: Green Amap active route line on the map (`x = 920..1680, y = 160..540`)
+                //   Signal C: Readable turn-card distance (`米` / `公里`) inside the white card
+                const bool compactCand = (spanR <= 715);
+                const int ballCx = compactCand ? 768 : 898;
+                int ballRingPts = 0, greenRoutePts = 0;
+                for (int dy : {-34, 0, 34}) {
+                    for (int dx : {-44, 44}) {
+                        Pixel bp = getPx(rgba, w, ballCx + dx, 94 + dy);
+                        if ((lumOf(bp) >= 218 && std::abs((int)bp.r - bp.b) <= 30) ||
+                            (bp.g >= 150 && (int)bp.g - bp.r >= 55) ||
+                            (bp.r >= 175 && (int)bp.r - bp.b >= 80)) {
+                            ballRingPts++;
+                        }
+                    }
+                }
+                for (int ry = 180; ry <= 520; ry += 28) {
+                    for (int rx = 920; rx <= 1660; rx += 36) {
+                        Pixel rp = getPx(rgba, w, rx, ry);
+                        if (rp.g >= 165 && rp.r <= 80 && (int)rp.g - rp.r >= 95 && (int)rp.g - rp.b >= 12) {
+                            greenRoutePts++;
+                        }
+                    }
+                }
+                int distCheck = readTurnCardDistanceMeters(rgba, w, h, SceneMode::AmapNavigating, (yTop >= 100),
+                                                           yTop, spanL, spanR, true, compactCand, false);
+                int amapSignals = (ballRingPts >= 4 ? 1 : 0) + (greenRoutePts >= 4 ? 1 : 0) + (distCheck >= 0 ? 1 : 0);
+                if (amapSignals < 2) return false;
+            }
         }
 
         outBottom = std::min(lastCardY, yTop + 348);
@@ -1224,6 +1283,69 @@ SceneMode detectScene(const uint8_t* rgba, int w, int h, DetectedSceneMeta& meta
                     return SceneMode::AmapCruise;
                 }
             }
+        }
+
+        //   (d) Fallback Fullscreen Amap 3D Navigation/Cruise Map Recognition (Multi-Feature Voting — NO single-icon veto!):
+        //       Even if Amap hides/updates its watermark or top-right Eagle-Eye icon (or during a long maneuver card transition),
+        //       recognize Amap Cruise / Active Map when >= 2 independent Amap map features co-occur:
+        //         Feature 1: Circular Amap Speedometer Ball at `(234, 95)` (Cruise) or `(898, 94)` / `(768, 94)` (Nav transition)
+        //         Feature 2: Vivid Amap emerald-green route ribbon (`G >= 165, R <= 80, G - R >= 95`) or blue Cruise GPS chevron (`y = 430..570`)
+        //         Feature 3: Active Amap Traffic-Light Capsule (`[红/绿 + 7-seg countdown]`) or bottom ETA / Cruise status bar
+        if (!isCarPlaySplitDashboard && notSplitScreen) {
+            int cruiseBallPts = 0, navBallPts = 0, greenRoutePts = 0, blueChevronPts = 0;
+            for (int dy : {-28, 0, 26}) {
+                for (int dx : {-42, 42}) {
+                    Pixel cp = getPx(rgba, w, 235 + dx, 95 + dy);
+                    if ((lumOf(cp) >= 220 && std::abs((int)cp.r - cp.b) <= 28) || (isDarkNavyCard(cp) && cp.r <= 46)) {
+                        cruiseBallPts++;
+                    }
+                    Pixel np = getPx(rgba, w, 898 + dx, 94 + dy);
+                    if ((lumOf(np) >= 220 && std::abs((int)np.r - np.b) <= 28) ||
+                        (np.g >= 150 && (int)np.g - np.r >= 55) ||
+                        (isDarkNavyCard(np) && np.r <= 46)) {
+                        navBallPts++;
+                    }
+                }
+            }
+            for (int ry = 180; ry <= 540; ry += 30) {
+                for (int rx = 620; rx <= 1620; rx += 40) {
+                    Pixel rp = getPx(rgba, w, rx, ry);
+                    if (rp.g >= 165 && rp.r <= 80 && (int)rp.g - rp.r >= 95 && (int)rp.g - rp.b >= 12) {
+                        greenRoutePts++;
+                    }
+                }
+            }
+            for (int cy = 440; cy <= 575; cy += 9) {
+                for (int cx = 860; cx <= 1260; cx += 12) {
+                    Pixel bp = getPx(rgba, w, cx, cy);
+                    if (bp.b >= 185 && bp.r <= 75 && (int)bp.b - bp.r >= 110 && bp.g >= 95) {
+                        blueChevronPts++;
+                    }
+                }
+            }
+            // Reject Idle 2D wide pill (`[🎯 ⭐]` across `x = 318..438, y = 66`)
+            int idleWidePill = 0;
+            for (int x = 318; x <= 438; x += 15) {
+                Pixel mp = getPx(rgba, w, x, 66);
+                if (lumOf(mp) >= 228 && std::abs((int)mp.r - mp.b) <= 22) idleWidePill++;
+            }
+            if (idleWidePill <= 5 && cruiseBallPts >= 5 && (blueChevronPts >= 3 || greenRoutePts >= 6)) {
+                // Verify speed digits inside `(200..270, 60..136)` so plain map circles never false-trigger
+                int spdInk = 0;
+                for (int y = 60; y <= 136; y += 3) {
+                    for (int x = 200; x <= 270; x += 3) {
+                        Pixel sp = getPx(rgba, w, x, y);
+                        if ((sp.b >= 160 && sp.r <= 95 && (int)sp.b - sp.r >= 75) ||
+                            (lumOf(sp) >= 195 && std::min({sp.r, sp.g, sp.b}) >= 175)) {
+                            spdInk++;
+                        }
+                    }
+                }
+                if (spdInk >= 20) {
+                    return SceneMode::AmapCruise;
+                }
+            }
+            (void)navBallPts;
         }
 
         // Now check CarPlay Split-Screen Dashboard active turn card (Top-Right Navigation Card + Bottom-Right Music Card)!
@@ -5771,8 +5893,8 @@ int readAmapNavSpeedometerBall(const uint8_t* rgba, int w, int h, SceneMode mode
 //   - Decimal dot `.` in `1.2公里` has `dh = 8..15px, dw = 8..15px` near baseline (`y0 >= yBase - 14`),
 //   - Unit character `米` (`1` char, `w ~ 45..52, h ~ 46..52`) vs `公里` (`2` chars, each `w ~ 44..52, h ~ 46..52`).
 int readTurnCardDistanceMeters(const uint8_t* rgba, int w, int h, SceneMode mode, bool navTopButtonsOpen,
-                               int cardTopY = 0, int cardLeftX = 160, int cardRightX = 804, bool darkInk = false,
-                               bool isCompact123 = false, bool isSplitNav = false, bool splitHasLaneBar = true) {
+                               int cardTopY, int cardLeftX, int cardRightX, bool darkInk,
+                               bool isCompact123, bool isSplitNav, bool splitHasLaneBar) {
     if (mode != SceneMode::AmapNavigating) return -1;
     const bool isCanonical1025Dark = (!darkInk && !isCompact123 && !isSplitNav &&
                                       cardLeftX >= 152 && cardLeftX <= 190 && cardRightX >= 760 && cardRightX <= 812);
@@ -6303,71 +6425,65 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
     rgba = workRgba;
 
     // =========================================================================
-    // STAGE 0 ROUTER: Distinguish Split-Screen vs Fullscreen FIRST!
-    //   1) If `detectCarPlaySplitDashboardLayout` matches CarPlay's 3-tile Split-Screen:
-    //      - Tile B (Top-Right `[topCardX0..1902, 18..354]`): Turn / Lane Card
-    //      - Tile A (Left `[mapX0..mapX1, 18..702]`): Map (Speed Ball, Traffic Lights, Speed Cameras)
-    //      - Tile C (Bottom-Right `[topCardX0..1902, 362..702]`): Lyrics / Music -> 100% DISCARDED!
-    //   2) If NOT Split-Screen, fall through with ZERO side effects to the untouched Fullscreen pipeline!
+    // MULTI-PATH SCENE ROUTER (NEVER VETO FULLSCREEN WHEN SPLIT TILE IS ABSENT!):
+    //   - Only enter Split-Screen Navigation when BOTH CarPlay's 3-tile split layout AND an active
+    //     top-right navigation turn card are positively confirmed!
+    //   - If `analyzeIsolatedSplitTurnCardTile` does not find a split turn card, ALWAYS fall through
+    //     to `detectScene()` so Fullscreen Amap Navigation / Cruise is NEVER falsely blocked!
     // =========================================================================
     SplitDashboardTiles splitTiles{};
     if (detectCarPlaySplitDashboardLayout(rgba, splitTiles)) {
         res.isSplitScreenLayout = true;
-        res.isCompact123Layout = splitTiles.isCompact123;
-        res.splitMapMaxX = splitTiles.mapX1;
+        if (analyzeIsolatedSplitTurnCardTile(rgba, width, height, splitTiles, smeta)) {
+            // Active Split-Screen Navigation confirmed!
+            res.isCompact123Layout = splitTiles.isCompact123;
+            res.splitMapMaxX = splitTiles.mapX1;
+            res.mode = SceneMode::AmapNavigating;
+            res.isSplitScreenNav = true;
+            res.navCardDarkInk = smeta.turnCardDarkInk;
+            res.theme = classifyMapTheme(rgba, width, height, splitTiles.mapX0 + 180, splitTiles.mapX1 - 80);
 
-        if (!analyzeIsolatedSplitTurnCardTile(rgba, width, height, splitTiles, smeta)) {
-            res.mode = SceneMode::NotAmap;
+            // Tile B (Top-Right Turn Card): Reuse shared `extractTurnCardLaneBar` & `readTurnCardDistanceMeters`
+            res.navCardTopY = smeta.turnCardTopY;
+            res.navCardLeftX = smeta.turnCardLeftX;
+            res.navCardRightX = smeta.turnCardRightX;
+            res.navCardBottomY = smeta.turnCardBottomY;
+            res.turnCardTransitioning = false;
+            if (smeta.splitHasSubLane && smeta.splitLaneTopY > 0) {
+                res.cardHasLaneCompartment = true;
+                res.navLaneTopY = smeta.splitLaneTopY;
+                res.navHeaderBottomY = smeta.splitLaneTopY - 2;
+                extractTurnCardLaneBar(rgba, width, height, res.mode, res.theme,
+                                       smeta.splitLaneTopY, smeta.splitLaneBotY, res.laneBar,
+                                       res.navCardLeftX, res.navCardRightX, res.navCardDarkInk);
+            } else {
+                res.cardHasLaneCompartment = false;
+                res.navLaneTopY = 0;
+                res.navHeaderBottomY = smeta.turnCardBottomY;
+            }
+            res.turnDistanceMeters = readTurnCardDistanceMeters(rgba, width, height, res.mode, false,
+                                                                res.navCardTopY, res.navCardLeftX, res.navCardRightX,
+                                                                res.navCardDarkInk, res.isCompact123Layout, true,
+                                                                res.cardHasLaneCompartment);
+
+            // Tile A (Left Map): Reuse shared Speedometer Ball, Speed-Limit Camera, and Traffic-Light detectors strictly inside `[mapX0..mapX1]`!
+            const int splitSpeedBallCx = res.isCompact123Layout ? 204 : 240;
+            res.speedBallOverspeed = detectAmapSpeedometerBallOverspeed(rgba, width, height, res.mode, res.isCompact123Layout, splitSpeedBallCx);
+            if (!skipVisualSpeed) {
+                res.visualSpeedKmh = readAmapNavSpeedometerBall(rgba, width, height, res.mode, false, res.isCompact123Layout, splitSpeedBallCx);
+            }
+            detectSpeedLimitAlerts(rgba, width, height, res.mode, res.navCardBottomY,
+                                   res.speedLimit, res.intervalSpeed, res.roadLimitKmh,
+                                   res.isCompact123Layout, true, res.splitMapMaxX);
+            detectTrafficLights(rgba, width, height, res.mode, res.theme, res.navCardBottomY,
+                                false, res.lights, res.lightGroups,
+                                res.isCompact123Layout, true, res.splitMapMaxX);
+
             auto t1 = std::chrono::steady_clock::now();
             res.elapsedMicros = std::chrono::duration<double, std::micro>(t1 - t0).count();
             return res;
         }
-
-        // Active Split-Screen Navigation confirmed!
-        res.mode = SceneMode::AmapNavigating;
-        res.isSplitScreenNav = true;
-        res.navCardDarkInk = smeta.turnCardDarkInk;
-        res.theme = classifyMapTheme(rgba, width, height, splitTiles.mapX0 + 180, splitTiles.mapX1 - 80);
-
-        // Tile B (Top-Right Turn Card): Reuse shared `extractTurnCardLaneBar` & `readTurnCardDistanceMeters`
-        res.navCardTopY = smeta.turnCardTopY;
-        res.navCardLeftX = smeta.turnCardLeftX;
-        res.navCardRightX = smeta.turnCardRightX;
-        res.navCardBottomY = smeta.turnCardBottomY;
-        res.turnCardTransitioning = false;
-        if (smeta.splitHasSubLane && smeta.splitLaneTopY > 0) {
-            res.cardHasLaneCompartment = true;
-            res.navLaneTopY = smeta.splitLaneTopY;
-            res.navHeaderBottomY = smeta.splitLaneTopY - 2;
-            extractTurnCardLaneBar(rgba, width, height, res.mode, res.theme,
-                                   smeta.splitLaneTopY, smeta.splitLaneBotY, res.laneBar,
-                                   res.navCardLeftX, res.navCardRightX, res.navCardDarkInk);
-        } else {
-            res.cardHasLaneCompartment = false;
-            res.navLaneTopY = 0;
-            res.navHeaderBottomY = smeta.turnCardBottomY;
-        }
-        res.turnDistanceMeters = readTurnCardDistanceMeters(rgba, width, height, res.mode, false,
-                                                            res.navCardTopY, res.navCardLeftX, res.navCardRightX,
-                                                            res.navCardDarkInk, res.isCompact123Layout, true,
-                                                            res.cardHasLaneCompartment);
-
-        // Tile A (Left Map): Reuse shared Speedometer Ball, Speed-Limit Camera, and Traffic-Light detectors strictly inside `[mapX0..mapX1]`!
-        const int splitSpeedBallCx = res.isCompact123Layout ? 204 : 240;
-        res.speedBallOverspeed = detectAmapSpeedometerBallOverspeed(rgba, width, height, res.mode, res.isCompact123Layout, splitSpeedBallCx);
-        if (!skipVisualSpeed) {
-            res.visualSpeedKmh = readAmapNavSpeedometerBall(rgba, width, height, res.mode, false, res.isCompact123Layout, splitSpeedBallCx);
-        }
-        detectSpeedLimitAlerts(rgba, width, height, res.mode, res.navCardBottomY,
-                               res.speedLimit, res.intervalSpeed, res.roadLimitKmh,
-                               res.isCompact123Layout, true, res.splitMapMaxX);
-        detectTrafficLights(rgba, width, height, res.mode, res.theme, res.navCardBottomY,
-                            false, res.lights, res.lightGroups,
-                            res.isCompact123Layout, true, res.splitMapMaxX);
-
-        auto t1 = std::chrono::steady_clock::now();
-        res.elapsedMicros = std::chrono::duration<double, std::micro>(t1 - t0).count();
-        return res;
+        smeta = {};
     }
 
     res.mode = detectScene(rgba, width, height, smeta);

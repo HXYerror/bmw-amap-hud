@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.4';
+const VERSION = '0.8.6';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -26,6 +26,9 @@ const COMP_DEBUG_LOG   = 'xahDebugLog';
 const COMP_STATE     = 'xahState';
 const COMP_LIVE      = 'xahLive';
 const COMP_PERF      = 'xahPerf';
+const COMP_SELF_HEAL = 'xahSelfHeal';
+const COMP_RESTART   = 'xahRestartSvc';
+const COMP_DIAG_INFO = 'xahDiagInfo';
 const COMP_POS_HEAD  = 'xahPosHeader';
 const COMP_POS_INFO  = 'xahPosInfo';
 const COMP_MOVE_UP   = 'xahMoveUp';
@@ -479,7 +482,8 @@ class AmapHudControlApp extends OnlineApp {
         };
 
         const resolveDetailedGear = () => {
-            if (this._lastSpeedKmh >= 18 && (this._canExplicitGear === 'D' || (this._ptGearLabel && this._ptGearLabel[0] !== 'R'))) {
+            if (this._lastSpeedKmh >= 10 &&
+                (this._canExplicitGear === 'D' || (this._ptGearLabel && this._ptGearLabel[0] !== 'R') || this._lastSpeedKmh >= 20)) {
                 clearStaleReverseFlags();
             }
             if (this._reverseLampOn || this._canExplicitGear === 'R' || this._ptGearLabel === 'R' || this._infraGearLabel === 'R') {
@@ -749,12 +753,11 @@ class AmapHudControlApp extends OnlineApp {
                                     }
                                 }
                             } else if (attrName === 'StatusReverseGear') {
+                                // Note: On MGU (`someip_vehicle_probe.jsonl`), `StatusReverseGear` emits `'SIGNAL_UNGUELTIG'` after exiting Reverse!
+                                // Only use it to CLEAR stale reverse when non-reverse, NEVER to latch `_infraGearLabel = 'R'` (`DataPowerTrain2` /
+                                // `dataDisplayGearboxSecure` / `LampExterior` already report genuine Reverse cleanly with explicit exit states!).
                                 const rv = val && val.statusGearBackwards;
-                                if (rv === 2 || rv === 'RUECKWAERTSGANG') {
-                                    this._infraGearLabel = 'R';
-                                    pushPowertrain(true);
-                                } else if (this._infraGearLabel === 'R' &&
-                                           (rv === 0 || rv === 1 || rv === 3 || rv === 'KEIN_RUECKWAERTSGANG' || rv === 'SIGNAL_UNGUELTIG')) {
+                                if (this._infraGearLabel === 'R' && rv !== 2 && rv !== 'RUECKWAERTSGANG') {
                                     this._infraGearLabel = '';
                                     pushPowertrain(true);
                                 }
@@ -1182,6 +1185,7 @@ class AmapHudControlApp extends OnlineApp {
         const names = [
             COMP_HEADER, COMP_ENABLE, COMP_TURN, COMP_LIGHT, COMP_CAM, COMP_OVERSPEED, COMP_TACH, COMP_PEDALS, COMP_TEMPS, COMP_AMBIENT, COMP_SCREENSHOTS, COMP_DEBUG_LOG,
             COMP_STATE, COMP_LIVE, COMP_PERF,
+            COMP_SELF_HEAL, COMP_RESTART, COMP_DIAG_INFO,
             COMP_POS_HEAD, COMP_POS_INFO, COMP_MOVE_UP, COMP_MOVE_DOWN, COMP_MOVE_LEFT, COMP_MOVE_RIGHT, COMP_MOVE_RESET,
             COMP_HINT
         ];
@@ -1189,49 +1193,74 @@ class AmapHudControlApp extends OnlineApp {
         const missing = names.filter((n) => !this._components[n]);
         if (missing.length) return Promise.reject(new Error(`Missing components: ${missing.join(', ')}`));
 
-        this._bind(COMP_ENABLE, () => {
-            delete this._written['selected:' + COMP_ENABLE];
-            this._sendCmd({ cmd: 'toggle_enabled' });
+        const bindToggle = (compName, cmdName, statusField, defSelected) => {
+            this._bind(compName, () => {
+                delete this._written['selected:' + compName];
+                if (!this._sock || this._sock.destroyed || !this._daemonStatus) {
+                    // Daemon not connected yet -> immediately re-sync UI back to false/default so checkbox NEVER lies!
+                    this._openSocket();
+                    this._render();
+                    return;
+                }
+                const cur = statusField === 'show_overspeed' || statusField === 'show_tach' ||
+                            statusField === 'show_pedals' || statusField === 'show_temps' || statusField === 'ambient_sync'
+                            ? (this._daemonStatus[statusField] !== false)
+                            : !!this._daemonStatus[statusField];
+                const nextVal = cur ? 0 : 1;
+                this._setSelected(compName, !!nextVal);
+                this._sendCmd({ cmd: cmdName, val: nextVal });
+            });
+            void defSelected;
+        };
+
+        bindToggle(COMP_ENABLE,      'toggle_enabled',     'enabled',         true);
+        bindToggle(COMP_TURN,        'toggle_turn',        'show_turn',       true);
+        bindToggle(COMP_LIGHT,       'toggle_light',       'show_light',      true);
+        bindToggle(COMP_CAM,         'toggle_cam',         'show_cam',        true);
+        bindToggle(COMP_OVERSPEED,   'toggle_overspeed',   'show_overspeed',  true);
+        bindToggle(COMP_TACH,        'toggle_tach',        'show_tach',       true);
+        bindToggle(COMP_PEDALS,      'toggle_pedals',      'show_pedals',     true);
+        bindToggle(COMP_TEMPS,       'toggle_temps',       'show_temps',      true);
+        bindToggle(COMP_AMBIENT,     'toggle_ambient',     'ambient_sync',    true);
+        bindToggle(COMP_SCREENSHOTS, 'toggle_screenshots', 'usb_screenshots', false);
+        bindToggle(COMP_DEBUG_LOG,   'toggle_log',         'debug_log',       false);
+
+        this._bind(COMP_SELF_HEAL, () => {
+            this._infraGearLabel = '';
+            if (this._ptGearLabel === 'R') this._ptGearLabel = '';
+            if (this._canExplicitGear === 'R') this._canExplicitGear = '';
+            this._reverseLampOn = false;
+            this._written = {};
+            this._localDiagMsg = '正在执行全链路自检与状态复原...';
+            this._render();
+            if (!this._sock || this._sock.destroyed) {
+                this._closeSocket();
+                this._openSocket();
+                setTimeout(() => this._sendCmd({ cmd: 'self_heal' }), 250);
+            } else {
+                this._sendCmd({ cmd: 'self_heal' });
+            }
         });
-        this._bind(COMP_TURN, () => {
-            delete this._written['selected:' + COMP_TURN];
-            this._sendCmd({ cmd: 'toggle_turn' });
-        });
-        this._bind(COMP_LIGHT, () => {
-            delete this._written['selected:' + COMP_LIGHT];
-            this._sendCmd({ cmd: 'toggle_light' });
-        });
-        this._bind(COMP_CAM, () => {
-            delete this._written['selected:' + COMP_CAM];
-            this._sendCmd({ cmd: 'toggle_cam' });
-        });
-        this._bind(COMP_OVERSPEED, () => {
-            delete this._written['selected:' + COMP_OVERSPEED];
-            this._sendCmd({ cmd: 'toggle_overspeed' });
-        });
-        this._bind(COMP_TACH, () => {
-            delete this._written['selected:' + COMP_TACH];
-            this._sendCmd({ cmd: 'toggle_tach' });
-        });
-        this._bind(COMP_PEDALS, () => {
-            delete this._written['selected:' + COMP_PEDALS];
-            this._sendCmd({ cmd: 'toggle_pedals' });
-        });
-        this._bind(COMP_TEMPS, () => {
-            delete this._written['selected:' + COMP_TEMPS];
-            this._sendCmd({ cmd: 'toggle_temps' });
-        });
-        this._bind(COMP_AMBIENT, () => {
-            delete this._written['selected:' + COMP_AMBIENT];
-            this._sendCmd({ cmd: 'toggle_ambient' });
-        });
-        this._bind(COMP_SCREENSHOTS, () => {
-            delete this._written['selected:' + COMP_SCREENSHOTS];
-            this._sendCmd({ cmd: 'toggle_screenshots' });
-        });
-        this._bind(COMP_DEBUG_LOG, () => {
-            delete this._written['selected:' + COMP_DEBUG_LOG];
-            this._sendCmd({ cmd: 'toggle_log' });
+
+        this._bind(COMP_RESTART, () => {
+            this._infraGearLabel = '';
+            if (this._ptGearLabel === 'R') this._ptGearLabel = '';
+            if (this._canExplicitGear === 'R') this._canExplicitGear = '';
+            this._reverseLampOn = false;
+            this._written = {};
+            this._localDiagMsg = '正在重启后台守护进程并重连控制通道 (约2秒恢复)...';
+            this._render();
+            if (this._sock && !this._sock.destroyed) {
+                this._sendCmd({ cmd: 'restart_service' });
+                setTimeout(() => {
+                    this._closeSocket();
+                    this._scheduleReconnect(1600);
+                }, 250);
+            } else {
+                // Socket activation (`xu-amap-hud.socket`) starts `xu-amap-hud.service` automatically on connect!
+                this._closeSocket();
+                this._openSocket();
+            }
         });
 
         this._bind(COMP_MOVE_UP,    () => this._nudgeOffset(0, -10, false));
@@ -1372,6 +1401,7 @@ class AmapHudControlApp extends OnlineApp {
                         const msg = JSON.parse(line);
                         if (msg && msg.ev === 'status') {
                             this._daemonStatus = msg;
+                            if (msg.diag) this._localDiagMsg = '';
                             this._applyAmbientTarget((msg.enabled && msg.ambient_sync !== false && msg.ambient_state) ? msg.ambient_state : 'restore');
                             if (this._visible) this._render();
                         }
@@ -1438,7 +1468,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.4 (全昼夜分屏多车道 · 单引擎防黑屏版)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.6 (多特征稳定识别 · 严选开关状态同步)');
         this._setSelected(COMP_ENABLE,      online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,        online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,       online ? !!s.show_light : true);
@@ -1456,9 +1486,10 @@ class AmapHudControlApp extends OnlineApp {
         this._writeText(COMP_POS_INFO, `当前位置偏移: X = ${ox >= 0 ? '+' + ox : ox} px, Y = ${oy >= 0 ? '+' + oy : oy} px`);
 
         if (!online) {
-            this._writeText(COMP_STATE, 'HUD 状态: 后台服务未连接（若刚安装请稍候或重启车机）');
+            this._writeText(COMP_STATE, 'HUD 状态: 后台服务重连中（也可点击下方「重启后台服务」立即唤醒）');
             this._writeText(COMP_LIVE,  '实时识别: —');
             this._writeText(COMP_PERF,  '性能指标: —');
+            this._writeText(COMP_DIAG_INFO, `自检报告: ${this._localDiagMsg || '后台未连接，点击上方按钮可自动唤醒并自检'}`);
             return;
         }
 
@@ -1495,10 +1526,23 @@ class AmapHudControlApp extends OnlineApp {
         );
         const cidStr = s.cid_res ? ` | 中控 ${s.cid_res}` : '';
         const hudStr = s.hud_res ? ` | HUD ${s.hud_res}` : '';
-        const snapStr = s.usb_screenshots ? ` | 异步截屏已存 ${s.usb_saved || 0}张` : '';
+        const frameStr = ` | 抓帧 ${s.frames || 0}${s.grab_fail ? '(败' + s.grab_fail + ')' : ''}`;
+        let usbHint = '';
+        if (s.usb_screenshots || s.debug_log) {
+            if (s.usb_state === 'readonly') usbHint = ' | [警告:U盘文件系统只读损坏,需电脑修复!]';
+            else if (s.usb_state === 'none') usbHint = ' | [未检测到可写U盘]';
+            else if (s.usb_screenshots) usbHint = ` | 截屏已存 ${s.usb_saved || 0}张`;
+            else usbHint = ' | U盘日志写入中';
+        }
         this._writeText(
             COMP_PERF,
-            `性能: 视觉识别 ${s.vision_ms} ms | CPU ${s.cpu_pct}% | 私有内存 ${s.anon_mb} MB | 模式 ${s.capture_mode}${cidStr}${hudStr}${snapStr}`
+            `性能: 识别 ${s.vision_ms}ms(抓${s.grab_ms || 0}ms)${frameStr} | CPU ${s.cpu_pct}% | 内存 ${s.anon_mb}MB${cidStr}${hudStr}${usbHint}`
+        );
+        const usbStatusMap = { writable: '可写正常', readonly: '只读损坏(需电脑修复)', none: '未插U盘' };
+        const defaultDiag = `就绪 | 抓帧累计 ${s.frames || 0} (失败 ${s.grab_fail || 0}) | U盘:${usbStatusMap[s.usb_state] || '未知'} | 点击上方按钮可随时强制复原`;
+        this._writeText(
+            COMP_DIAG_INFO,
+            `自检报告: ${this._localDiagMsg || s.diag || defaultDiag}`
         );
     }
 
