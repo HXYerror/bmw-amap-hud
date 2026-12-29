@@ -4678,23 +4678,34 @@ int readRedPillDistanceMeters(const uint8_t* rgba, int w, int h, int pillX0, int
 // Detect continuous vertical Interval Average-Speed Capsule (`区间车速` + `剩余公里/剩余米`, `x = 840..960, y = 170..366`)
 // directly below Amap's `(904, 96)` speedometer ball!
 // Populates `outInterval` with:
-//   - `isOverspeedRed`: true when capsule background turns crimson (`83 区间车速 / 981 剩余米` in `f2756`), false when blue (`117 / 7.8公里` in `f1556`)
+//   - `isOverspeedRed`: true when capsule background turns crimson/coral (`83 区间车速 / 981 剩余米` or daytime coral `(250, 92, 94)` in `f6020`), false when blue (`117 / 7.8公里` in `f1556`)
 //   - `avgSpeedKmh`: upper white bold digits (`y = 176..228`, e.g. `117`, `83`)
 //   - `remainingMeters`: lower white bold digits + decimal + unit (`y = 276..354`, e.g. `7800` for `7.8公里`, `981` for `981米`)
-bool detectVerticalIntervalSpeedCapsule(const uint8_t* rgba, int w, int h, int navYShift, IntervalSpeedStatus& outInterval, bool isCompact123 = false) {
+bool detectVerticalIntervalSpeedCapsule(const uint8_t* rgba, int w, int h, bool navTopButtonsOpen, IntervalSpeedStatus& outInterval, bool isCompact123 = false) {
     outInterval = {};
-    if (navYShift != 0 || h < 720) return false;
+    // Note: Do NOT gate on `turnCardBottomY > 380`! A 3D highway junction zoom card (`effectiveCardMaskBottomY = 610`)
+    // sits purely on the left (`x <= 804`) and does NOT hide or shift the vertical interval capsule at `x = 840..960`!
+    // Only skip when `navTopButtonsOpen` (top action bar open, which pushes the speedometer/capsule down).
+    if (navTopButtonsOpen || h < 720) return false;
     const int xShift = isCompact123 ? -132 : 0;
+    auto isCapsuleBluePx = [](Pixel q) {
+        return q.b >= 175 && q.r <= 65 && q.g >= 68 && (int)q.b - (int)q.r >= 125;
+    };
+    // Daytime overspeed red capsule has a vertical crimson-to-coral gradient (`(250,48,50)` top -> `(251,100,101)` bottom)!
+    auto isCapsuleRedPx = [](Pixel q) {
+        return q.r >= 190 && q.g <= 116 && q.b <= 116 &&
+               (int)q.r - (int)q.g >= 115 && (int)q.r - (int)q.b >= 115;
+    };
     int bluePx = 0, redPx = 0, totPx = 0;
     for (int y = 178; y <= 362; y += 8) {
         for (int x = 852 + xShift; x <= 956 + xShift; x += 8) {
             totPx++;
             Pixel q = getPx(rgba, w, x, y);
-            if (q.b >= 180 && q.r <= 58 && q.g >= 72 && (int)q.b - (int)q.r >= 135) bluePx++;
-            else if (q.r >= 190 && q.g <= 78 && q.b <= 78 && (int)q.r - (int)q.g >= 125) redPx++;
+            if (isCapsuleBluePx(q)) bluePx++;
+            else if (isCapsuleRedPx(q)) redPx++;
         }
     }
-    if (bluePx < totPx * 58 / 100 && redPx < totPx * 58 / 100) return false;
+    if (bluePx < totPx * 56 / 100 && redPx < totPx * 56 / 100) return false;
 
     outInterval.active = true;
     outInterval.isOverspeedRed = (redPx > bluePx);
@@ -4706,14 +4717,26 @@ bool detectVerticalIntervalSpeedCapsule(const uint8_t* rgba, int w, int h, int n
 
     auto isCapsuleColorBg = [&](int x, int y) {
         Pixel q = getPx(rgba, w, x, y);
-        if (q.b >= 170 && q.r <= 75 && q.g >= 65 && (int)q.b - (int)q.r >= 115) return true;
-        if (q.r >= 175 && q.g <= 88 && q.b <= 88 && (int)q.r - (int)q.g >= 105) return true;
+        if (q.b >= 165 && q.r <= 78 && q.g >= 62 && (int)q.b - (int)q.r >= 110) return true;
+        if (q.r >= 175 && q.g <= 122 && q.b <= 122 &&
+            (int)q.r - (int)q.g >= 100 && (int)q.r - (int)q.b >= 100) return true;
         return false;
     };
+    // Require the white pixel to be INSIDE the capsule (bounded by capsule color on BOTH sides or vertically),
+    // so bright daytime map background outside the rounded bottom corners (`x >= 942, y >= 332`) NEVER leaks into `unitY0..unitY1`!
     auto isCapsuleWhiteInk = [&](int x, int y) {
         if (!isWhiteInk(x, y)) return false;
-        return isCapsuleColorBg(842 + xShift, y) || isCapsuleColorBg(958 + xShift, y) ||
-               isCapsuleColorBg(x, std::max(160, y - 24)) || isCapsuleColorBg(x, std::min(365, y + 24));
+        bool hBounded = isCapsuleColorBg(842 + xShift, y) || isCapsuleColorBg(958 + xShift, y);
+        bool vBounded = isCapsuleColorBg(x, std::max(160, y - 24)) || isCapsuleColorBg(x, std::min(365, y + 24));
+        if (y >= 322) {
+            // Near the rounded bottom cap (`y = 322..358`), verify local capsule color directly above (`y - 16`)
+            // and either left/right (`x ± 6`) so bright map background outside the bottom corners NEVER leaks into `unitY0..unitY1`!
+            return (isCapsuleColorBg(std::max(842 + xShift, x - 6), y) ||
+                    isCapsuleColorBg(std::min(958 + xShift, x + 6), y) ||
+                    isCapsuleColorBg(x, std::max(160, y - 16))) &&
+                   isCapsuleColorBg(x, std::max(160, y - 24));
+        }
+        return hBounded || vBounded;
     };
 
     struct YBand { int y0, y1; };
@@ -4847,13 +4870,44 @@ bool detectVerticalIntervalSpeedCapsule(const uint8_t* rgba, int w, int h, int n
         digitsRead++;
     }
     if (digitsRead >= 1 && intVal >= 0) {
+        // Measure `"剩余公里"` (4 chars, `uWidth ~ 92..104px`) vs `"剩余米"` (3 chars, `uWidth ~ 60..76px`)
+        // strictly inside the centered unit text row (`unitY0..std::min(342, unitY1)`), ignoring any stray corner pixels
+        // separated by a wide gap from the centered unit text!
+        const int uYMax = std::min(342, unitY1);
+        const int uX0 = 846 + xShift;
+        const int uX1 = 954 + xShift;
         int uMinX = 9999, uMaxX = 0;
-        for (int x = 845 + xShift; x <= 955 + xShift; ++x) {
+        int runStart = -1, gap = 0;
+        int bestS = -1, bestE = -1;
+        for (int x = uX0; x <= uX1 + 1; ++x) {
             int uc = 0;
-            for (int y = unitY0; y <= unitY1; ++y) if (isCapsuleWhiteInk(x, y)) uc++;
-            if (uc >= 2) { uMinX = std::min(uMinX, x); uMaxX = std::max(uMaxX, x); }
+            if (x <= uX1) {
+                for (int y = unitY0; y <= uYMax; ++y) {
+                    if (isCapsuleWhiteInk(x, y)) uc++;
+                }
+            }
+            if (uc >= 2) {
+                if (runStart < 0) runStart = x;
+                gap = 0;
+            } else if (runStart >= 0) {
+                gap++;
+                if (gap >= 14 || x > uX1) {
+                    int runEnd = x - gap;
+                    int rCx = (runStart + runEnd) / 2;
+                    int capCx = 898 + xShift;
+                    if (std::abs(rCx - capCx) <= 22 && (runEnd - runStart) > (bestE - bestS)) {
+                        bestS = runStart;
+                        bestE = runEnd;
+                    }
+                    runStart = -1;
+                    gap = 0;
+                }
+            }
         }
-        // Distinguish 4-char `"剩余公里"` (`uWidth = 96..104px`, `intVal < 100` or `seenDot`) from 3-char `"剩余米"` (`uWidth = 70..78px`, `1..999m`)!
+        if (bestS >= 0 && bestE >= bestS) {
+            uMinX = bestS;
+            uMaxX = bestE;
+        }
         int uWidth = (uMaxX >= uMinX) ? (uMaxX - uMinX + 1) : 0;
         bool isKm = seenDot || (intVal < 100 && uWidth >= 86);
         if (isKm) {
@@ -4923,7 +4977,8 @@ int readFixedBottomRoadLimitTile(const uint8_t* rgba, int w, int h, SceneMode mo
 
 void detectSpeedLimitAlerts(const uint8_t* rgba, int w, int h, SceneMode mode, int turnCardBottomY,
                             SpeedLimitAlert& outAlert, IntervalSpeedStatus& outInterval, int& outRoadLimit,
-                            bool isCompact123 = false, bool isSplitNav = false, int splitMapMaxX = 0) {
+                            bool isCompact123 = false, bool isSplitNav = false, int splitMapMaxX = 0,
+                            bool navTopButtonsOpen = false) {
     outAlert = {};
     outInterval = {};
     outRoadLimit = 0;
@@ -4931,7 +4986,7 @@ void detectSpeedLimitAlerts(const uint8_t* rgba, int w, int h, SceneMode mode, i
 
     // 1. Fixed Slot Tile A: Vertical Interval Average-Speed Capsule (`x = 836..974` on 10.25", `704..842` on 12.3")
     if (mode == SceneMode::AmapNavigating && !isSplitNav) {
-        detectVerticalIntervalSpeedCapsule(rgba, w, h, (turnCardBottomY > 380 ? 124 : 0), outInterval, isCompact123);
+        detectVerticalIntervalSpeedCapsule(rgba, w, h, navTopButtonsOpen, outInterval, isCompact123);
     }
 
     // 2. Fixed Slot Tile B: Bottom-Center Static Road Speed-Limit Badge (`y >= 634`)
@@ -6874,7 +6929,8 @@ FramePerception AmapVisionDetector::analyzeRGBA(const uint8_t* rgba, int width, 
         // Stage 3 & 4: Fixed Interval/Road-Limit Slots + Masked Open 3D Map Detections (with Day/Night `res.theme`!)
         detectSpeedLimitAlerts(rgba, width, height, res.mode, effectiveCardMaskBottomY,
                                res.speedLimit, res.intervalSpeed, res.roadLimitKmh,
-                               res.isCompact123Layout, res.isSplitScreenNav, res.splitMapMaxX);
+                               res.isCompact123Layout, res.isSplitScreenNav, res.splitMapMaxX,
+                               navTopButtonsOpen);
         detectTrafficLights(rgba, width, height, res.mode, res.theme, effectiveCardMaskBottomY,
                             res.intervalSpeed.active, res.lights, res.lightGroups,
                             res.isCompact123Layout, res.isSplitScreenNav, res.splitMapMaxX);

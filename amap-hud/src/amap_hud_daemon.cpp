@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <mutex>
 #include <poll.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -390,21 +391,32 @@ private:
         const char* shmFile = "/dev/shm/xu-amap-hud/snap.rgb";
         ::unlink(shmFile);
 
-        pid_t c = ::fork();
-        if (c == 0) {
-            ::setpgid(0, 0);
-            ::setenv("XDG_RUNTIME_DIR", "/run/wayland", 1);
-            int devNull = ::open("/dev/null", O_WRONLY);
-            if (devNull >= 0) {
-                ::dup2(devNull, STDOUT_FILENO);
-                ::dup2(devNull, STDERR_FILENO);
-                ::close(devNull);
-            }
-            ::execl("/usr/bin/winston-grabber", "winston-grabber",
-                    "-s", "center", shmFile, static_cast<char*>(nullptr));
-            ::_exit(127);
+        // Use `posix_spawn` (vfork+exec under glibc, ZERO page-table copy & ZERO multithreaded `fork()` lock hazards!)
+        // `XDG_RUNTIME_DIR=/run/wayland` is set once in `main()` and `xu-amap-hud.service`.
+        posix_spawn_file_actions_t fa;
+        posix_spawnattr_t attr;
+        if (::posix_spawn_file_actions_init(&fa) != 0) return false;
+        if (::posix_spawnattr_init(&attr) != 0) {
+            ::posix_spawn_file_actions_destroy(&fa);
+            return false;
         }
-        if (c < 0) return false;
+        ::posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        ::posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+        ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+        ::posix_spawnattr_setpgroup(&attr, 0);
+
+        char arg0[] = "winston-grabber";
+        char arg1[] = "-s";
+        char arg2[] = "center";
+        char arg3[64];
+        std::snprintf(arg3, sizeof(arg3), "%s", shmFile);
+        char* argvSpawn[] = {arg0, arg1, arg2, arg3, nullptr};
+
+        pid_t c = -1;
+        int rc = ::posix_spawn(&c, "/usr/bin/winston-grabber", &fa, &attr, argvSpawn, environ);
+        ::posix_spawn_file_actions_destroy(&fa);
+        ::posix_spawnattr_destroy(&attr);
+        if (rc != 0 || c <= 0) return false;
 
         int st = 0;
         int waitedMs = 0;
@@ -505,9 +517,78 @@ private:
     std::vector<uint8_t> rgb24Buf_;
 };
 
-// Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no writable USB stick is mounted)
+// Attempt `/bin/mount -o remount,rw <mp>` when BMW MGU's udisks mounts a USB stick read-only by default!
+// Rate-limited to once per 8 seconds per mount point so we never spam fork/exec on genuinely write-protected media.
+bool tryRemountUsbRw(const std::string& mp) {
+    static std::mutex remountMu;
+    static std::string lastMp;
+    static int64_t lastTryMs = 0;
+    {
+        std::lock_guard<std::mutex> lk(remountMu);
+        int64_t now = monoMs();
+        if (mp == lastMp && (now - lastTryMs) < 8000) {
+            return false;
+        }
+        lastMp = mp;
+        lastTryMs = now;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    if (::posix_spawn_file_actions_init(&fa) != 0) return false;
+    if (::posix_spawnattr_init(&attr) != 0) {
+        ::posix_spawn_file_actions_destroy(&fa);
+        return false;
+    }
+    ::posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    ::posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    ::posix_spawnattr_setpgroup(&attr, 0);
+
+    char arg0[] = "mount";
+    char arg1[] = "-o";
+    char arg2[] = "remount,rw";
+    std::vector<char> arg3(mp.begin(), mp.end());
+    arg3.push_back('\0');
+    char* argvSpawn[] = {arg0, arg1, arg2, arg3.data(), nullptr};
+
+    const char* mountBin = (::access("/bin/mount", X_OK) == 0) ? "/bin/mount" : "/usr/bin/mount";
+    pid_t c = -1;
+    int rc = ::posix_spawn(&c, mountBin, &fa, &attr, argvSpawn, environ);
+    ::posix_spawn_file_actions_destroy(&fa);
+    ::posix_spawnattr_destroy(&attr);
+    if (rc != 0 || c <= 0) return false;
+    int st = 0;
+    int waitedMs = 0;
+    while (waitedMs < 4000) {
+        pid_t r = ::waitpid(c, &st, WNOHANG);
+        if (r == c) break;
+        ::usleep(10000);
+        waitedMs += 10;
+    }
+    if (waitedMs >= 4000) {
+        ::kill(-c, SIGKILL);
+        ::waitpid(c, &st, 0);
+        return false;
+    }
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// Real write probe (creates + unlinks tiny temp file) because `access(W_OK)` alone can be fooled on root/FUSE mounts
+bool probeDirWritable(const std::string& dir) {
+    std::string probe = dir + "/.xah_rw_probe";
+    int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    ::close(fd);
+    ::unlink(probe.c_str());
+    return true;
+}
+
+// Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no writable USB stick is mounted).
+// When `allowRemount == true` (ONLY when user explicitly enabled `usbScreenshots` or `debugLog`!),
+// automatically runs `/bin/mount -o remount,rw /media/<LABEL>` if BMW MGU udisks mounted the USB stick read-only!
 // Also sets `outUsbState` to `"writable"`, `"readonly"`, or `"none"` so the HMI shows the exact truth!
-std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr) {
+std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr, bool allowRemount = false) {
     if (outUsbState) *outUsbState = "none";
     DIR* md = ::opendir("/media");
     if (!md) return {};
@@ -521,15 +602,23 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr) {
         struct stat rsb{};
         if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
         sawAnyDir = true;
-        if (::access(root.c_str(), W_OK) != 0) {
+
+        bool rootWritable = (::access(root.c_str(), W_OK) == 0) &&
+                            (!allowRemount || probeDirWritable(root));
+        if (!rootWritable && allowRemount) {
+            tryRemountUsbRw(root);
+            rootWritable = (::access(root.c_str(), W_OK) == 0) && probeDirWritable(root);
+        }
+        if (!rootWritable) {
             sawReadOnly = true;
             continue;
         }
         std::string cand = root + "/bmw_captures";
         struct stat sb{};
         if (::stat(cand.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode)) {
-            // Verify real write capability inside `bmw_captures` (catches ExFAT remounted read-only mid-run!)
-            if (::access(cand.c_str(), W_OK) == 0) {
+            bool candWritable = (::access(cand.c_str(), W_OK) == 0) &&
+                                (!allowRemount || probeDirWritable(cand));
+            if (candWritable) {
                 usbDir = cand;
                 break;
             } else {
@@ -540,10 +629,10 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr) {
         if (fallbackDir.empty()) fallbackDir = cand;
     }
     ::closedir(md);
-    if (usbDir.empty() && !fallbackDir.empty()) {
+    if (usbDir.empty() && !fallbackDir.empty() && allowRemount) {
         ::mkdir(fallbackDir.c_str(), 0755);
         struct stat sb{};
-        if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && ::access(fallbackDir.c_str(), W_OK) == 0) {
+        if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && probeDirWritable(fallbackDir)) {
             usbDir = fallbackDir;
         } else if (sawAnyDir) {
             sawReadOnly = true;
@@ -558,15 +647,13 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr) {
 }
 
 // Non-blocking Async USB Screenshot Writer (Drop-Latest Single-Slot Queue):
-// - Default OFF (`cfg.usbScreenshots == false`): worker sleeps on condvar with 0% CPU and 0 I/O!
-// - When ON: reuses the exact RGBA frame ALREADY grabbed by `GrabberStream` (at most 1fps),
-//   writes to USB in a background thread WITHOUT blocking the main HUD loop and WITHOUT `fsync()`,
-//   dropping frames cleanly if ExFAT USB flash GC ever stalls!
+// - LAZY THREAD START: when `cfg.usbScreenshots == false` (default), NO `std::thread` is spawned at all,
+//   so the entire daemon remains 100% single-threaded just like v0.8.1/v0.8.2 (zero multithreaded `fork()` risk!).
+// - When ON: spawns the worker thread on demand, reuses the exact RGBA frame ALREADY grabbed by `GrabberStream`
+//   (at most 1fps), encodes JPEG + writes to USB off the main HUD loop, and cleanly joins when turned OFF.
 class AsyncUsbScreenshotWriter {
 public:
-    AsyncUsbScreenshotWriter() {
-        worker_ = std::thread([this]() { workerLoop(); });
-    }
+    AsyncUsbScreenshotWriter() = default;
 
     ~AsyncUsbScreenshotWriter() {
         shutdown();
@@ -575,24 +662,42 @@ public:
     void shutdown() {
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stop_) return;
             stop_ = true;
+            pendingRgba_.clear();
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = false;
+            busy_ = false;
+        }
     }
 
     void setEnabled(bool en) {
-        std::lock_guard<std::mutex> lk(mu_);
         if (!en) {
-            pendingRgba_.clear();
+            shutdown();
+            std::lock_guard<std::mutex> lk(mu_);
             sessionDir_.clear();
             savedFrames_ = 0;
+            savedAtomic_.store(0, std::memory_order_relaxed);
+            return;
+        }
+        if (!worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                stop_ = false;
+                busy_ = false;
+            }
+            worker_ = std::thread([this]() { workerLoop(); });
         }
     }
 
     bool tryEnqueueFrame(GrabberStream& grabber, const uint8_t* rgba1920, int64_t nowMs) {
         if (!rgba1920 || (nowMs - lastEnqueueMs_) < 1000) return false;
+        if (!worker_.joinable()) {
+            setEnabled(true);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (busy_ || !pendingRgba_.empty()) {
@@ -637,7 +742,7 @@ private:
     }
 
     void writeOneJpgToUsb(const std::vector<uint8_t>& jpg) {
-        std::string usbCaptures = findMountedUsbCapturesDir();
+        std::string usbCaptures = findMountedUsbCapturesDir(nullptr, true);
         if (usbCaptures.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
             sessionDir_.clear();
@@ -688,7 +793,7 @@ private:
 
         std::string tmpPath = curSession + "/_capturing_tmp.jpg";
         std::string dstPath = curSession + fname;
-        if (FILE* f = std::fopen(tmpPath.c_str(), "wb")) {
+        if (FILE* f = std::fopen(tmpPath.c_str(), "wbe")) {
             size_t wr = std::fwrite(jpg.data(), 1, jpg.size(), f);
             std::fflush(f);
             // Safe worker-thread `fsync` BEFORE rename: runs 100% on the background thread (main HUD & Weston loop
@@ -750,6 +855,7 @@ public:
             int fl = ::fcntl(3, F_GETFL, 0);
             if (fl >= 0) {
                 ::fcntl(3, F_SETFL, fl | O_NONBLOCK);
+                ::fcntl(3, F_SETFD, FD_CLOEXEC);
                 srvFd_ = 3;
                 systemdManaged_ = true;
                 return true;
@@ -766,10 +872,8 @@ public:
         }
         ::unlink(sockPath);
 
-        srvFd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        srvFd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (srvFd_ < 0) return false;
-        int flags = ::fcntl(srvFd_, F_GETFL, 0);
-        if (flags >= 0) ::fcntl(srvFd_, F_SETFL, flags | O_NONBLOCK);
 
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -800,10 +904,8 @@ public:
     void pollClients(StatusFn&& makeStatusJson, CmdHandler&& onCmd) {
         if (srvFd_ < 0) return;
         while (true) {
-            int c = ::accept(srvFd_, nullptr, nullptr);
+            int c = ::accept4(srvFd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (c < 0) break;
-            int fl = ::fcntl(c, F_GETFL, 0);
-            if (fl >= 0) ::fcntl(c, F_SETFL, fl | O_NONBLOCK);
             clients_.push_back(c);
             rxBufs_.emplace_back();
             sendLine(c, makeStatusJson());
@@ -871,6 +973,8 @@ int main(int argc, char** argv) {
     ::signal(SIGINT, onSignal);
     ::signal(SIGTERM, onSignal);
     ::signal(SIGPIPE, SIG_IGN);
+    // Set `XDG_RUNTIME_DIR` ONCE at single-threaded startup (NEVER call `setenv()` after `fork()`!)
+    ::setenv("XDG_RUNTIME_DIR", "/run/wayland", 1);
     if (::nice(10) < 0) {}
 
     std::string configPath = "/var/opt/xu-amap-hud/state/config.json";
@@ -958,7 +1062,7 @@ int main(int argc, char** argv) {
 
     auto maybeDumpSomeipInterfacesToUsb = [&]() {
         if (!cfg.debugLog || dumpedSomeipIfDb) return;
-        std::string usbDir = findMountedUsbCapturesDir();
+        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
         if (usbDir.empty()) return;
         // Copy MGU's official SOME/IP interface schema (`/etc/oap/someip/someip-interfaces.json`) once onto USB
         // ONLY when user explicitly turns `debugLog` ON!
@@ -973,7 +1077,7 @@ int main(int argc, char** argv) {
             dumpedSomeipIfDb = true;
             return;
         }
-        FILE* df = std::fopen(dstPath.c_str(), "wb");
+        FILE* df = std::fopen(dstPath.c_str(), "wbe");
         if (df) {
             char cbuf[8192];
             size_t n = 0;
@@ -989,12 +1093,12 @@ int main(int argc, char** argv) {
 
     auto appendProbeToUsb = [&](const std::string& rawJsonLine) {
         if (!cfg.debugLog) return;
-        std::string usbDir = findMountedUsbCapturesDir();
+        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
         if (usbDir.empty()) return;
         std::string pPath = usbDir + "/someip_vehicle_probe.jsonl";
         struct stat psb{};
         if (::stat(pPath.c_str(), &psb) == 0 && psb.st_size > 1024 * 1024) return;
-        FILE* pf = std::fopen(pPath.c_str(), "ab");
+        FILE* pf = std::fopen(pPath.c_str(), "abe");
         if (!pf) return;
         std::fprintf(pf, "%s\n", rawJsonLine.c_str());
         std::fflush(pf);
@@ -1002,7 +1106,7 @@ int main(int argc, char** argv) {
     };
 
     auto appendUsbDiagLog = [&](const std::string& statusJson) {
-        std::string usbDir = findMountedUsbCapturesDir();
+        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
         if (usbDir.empty()) return;
 
         std::string logPath = usbDir + "/amap_hud_debug.log";
@@ -1011,7 +1115,7 @@ int main(int argc, char** argv) {
             ::rename((logPath + ".1").c_str(), (logPath + ".2").c_str());
             ::rename(logPath.c_str(), (logPath + ".1").c_str());
         }
-        FILE* lf = std::fopen(logPath.c_str(), "ab");
+        FILE* lf = std::fopen(logPath.c_str(), "abe");
         if (!lf) return;
         std::time_t wtt = std::time(nullptr);
         struct tm wtm{};
@@ -1115,7 +1219,7 @@ int main(int argc, char** argv) {
 
         if (!gforceCsvBuf.empty() && (forceFlush || (nowMs - lastGforceFlushMs) >= 3000 || gforceCsvBuf.size() >= 4096)) {
             lastGforceFlushMs = nowMs;
-            std::string usbDir = findMountedUsbCapturesDir();
+            std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
             if (usbDir.empty()) {
                 // No USB stick inserted: cap ring buffer so RAM never grows, never touch eMMC!
                 if (gforceCsvBuf.size() > 16384) gforceCsvBuf.erase(0, gforceCsvBuf.size() - 8192);
@@ -1143,7 +1247,7 @@ int main(int argc, char** argv) {
                 gforceSessionFile.clear(); // Rotate cleanly if single session exceeds 32 MB
                 return;
             }
-            if (FILE* gf = std::fopen(gforceSessionFile.c_str(), "ab")) {
+            if (FILE* gf = std::fopen(gforceSessionFile.c_str(), "abe")) {
                 if (writeHdr) {
                     static constexpr const char* kCsvHdr =
                         "epoch_ms,mono_ms,lat_g,lon_g,total_g,speed_kmh,rpm,gear,throttle_pct,autohold,oil_c,coolant_c\n";
@@ -1193,7 +1297,7 @@ int main(int argc, char** argv) {
             else if (c != '\n' && c != '\r' && c != '\\') safeSavedAmb.push_back(c);
         }
         const char* usbState = "none";
-        findMountedUsbCapturesDir(&usbState);
+        findMountedUsbCapturesDir(&usbState, cfg.usbScreenshots || cfg.debugLog);
         std::string safeDiag;
         for (char c : lastDiagReport) {
             if (c == '"' || c == '\\') safeDiag.push_back(' ');
@@ -1202,7 +1306,7 @@ int main(int argc, char** argv) {
         char buf[3072];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.6\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.8.7\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
             "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"usb_state\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
             "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_res\":\"%dx%d\",\"hud_backend\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\",\"hud_layer\":\"%s\","
@@ -1505,9 +1609,11 @@ int main(int argc, char** argv) {
                     probeScene = sn[(int)lastRaw.mode];
                 }
                 const char* usbSt = "none";
-                findMountedUsbCapturesDir(&usbSt);
+                findMountedUsbCapturesDir(&usbSt, cfg.usbScreenshots || cfg.debugLog);
                 const char* usbCn = (std::strcmp(usbSt, "writable") == 0) ? "可写正常"
-                                  : (std::strcmp(usbSt, "readonly") == 0) ? "只读损坏(需电脑修复)" : "未插U盘";
+                                  : (std::strcmp(usbSt, "readonly") == 0)
+                                      ? ((cfg.usbScreenshots || cfg.debugLog) ? "只读且remount失败" : "只读(开日志/截屏后自动重挂)")
+                                      : "未插U盘";
 
                 std::time_t tnow = std::time(nullptr);
                 struct tm tmv{};

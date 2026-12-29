@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.6 (多特征稳定识别 · 严选开关状态同步)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.7 (自动重挂U盘读写 · 一键自检复原)", "type": "Text" } }
           ]
         },
         "21": {

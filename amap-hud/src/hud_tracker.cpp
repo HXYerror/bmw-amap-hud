@@ -1079,16 +1079,23 @@ HudDisplayState HudTemporalTracker::update(const FramePerception& raw, int64_t t
             merged.remainingMeters = lastInterval_.remainingMeters;
         } else if (merged.remainingMeters > 0 && lastInterval_.active && lastInterval_.remainingMeters > 0 &&
                    (timestampMs - lastIntervalSeenMs_) <= 2500) {
-            // Monotonicity guard inside the same active interval zone: remaining distance NEVER jumps upward by `> 250m` on a 1-frame glitch!
+            // Monotonicity guard inside the same active interval zone:
+            //   - A 1-frame unit glitch (`88m -> 88000m`) or upward jump (`> 250m`) while still far from the end (`> 120m`)
+            //     is rejected, whereas transitioning cleanly out of a finished zone (`lastRem <= 120m`) into a brand-new
+            //     consecutive interval zone (`merged.remainingMeters >= 1000m && <= 35000m`) is allowed!
             int ivDiff = merged.remainingMeters - lastInterval_.remainingMeters;
-            if (ivDiff > 250 && lastInterval_.remainingMeters <= 15000) {
+            bool newConsecutiveZone = (lastInterval_.remainingMeters <= 120 &&
+                                       merged.remainingMeters >= 1000 &&
+                                       merged.remainingMeters <= 35000 &&
+                                       (merged.remainingMeters % 100) == 0);
+            if (!newConsecutiveZone && ivDiff > 250 && lastInterval_.remainingMeters <= 15000) {
                 merged.remainingMeters = lastInterval_.remainingMeters;
             }
         }
         lastInterval_ = merged;
         lastIntervalSeenMs_ = timestampMs;
         out.intervalSpeed = merged;
-    } else if (lastInterval_.active && (timestampMs - lastIntervalSeenMs_) <= 1800) {
+    } else if (lastInterval_.active && (timestampMs - lastIntervalSeenMs_) <= 2800) {
         out.intervalSpeed = lastInterval_;
     } else {
         lastInterval_ = {};

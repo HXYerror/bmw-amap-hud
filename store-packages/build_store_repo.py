@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACK_MTIME = 1792281600
 
-HUD_VERSION = "0.8.6"
+HUD_VERSION = "0.8.7"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 

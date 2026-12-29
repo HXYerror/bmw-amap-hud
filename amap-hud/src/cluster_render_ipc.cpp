@@ -103,8 +103,15 @@ bool ClusterRenderClient::tryConnect(int64_t nowMs) {
     if (nowMs - lastConnectAttemptMs_ < 1000) return false;
     lastConnectAttemptMs_ = nowMs;
 
+#ifdef SOCK_CLOEXEC
+    int s = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     int s = ::socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
     if (s < 0) return false;
+#ifndef SOCK_CLOEXEC
+    ::fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
 
     int flags = ::fcntl(s, F_GETFL, 0);
     if (flags >= 0) ::fcntl(s, F_SETFL, flags | O_NONBLOCK);

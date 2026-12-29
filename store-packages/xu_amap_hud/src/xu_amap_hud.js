@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.6';
+const VERSION = '0.8.7';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -1468,7 +1468,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.6 (多特征稳定识别 · 严选开关状态同步)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.7 (自动重挂U盘读写 · 一键自检复原)');
         this._setSelected(COMP_ENABLE,      online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,        online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,       online ? !!s.show_light : true);
@@ -1529,7 +1529,7 @@ class AmapHudControlApp extends OnlineApp {
         const frameStr = ` | 抓帧 ${s.frames || 0}${s.grab_fail ? '(败' + s.grab_fail + ')' : ''}`;
         let usbHint = '';
         if (s.usb_screenshots || s.debug_log) {
-            if (s.usb_state === 'readonly') usbHint = ' | [警告:U盘文件系统只读损坏,需电脑修复!]';
+            if (s.usb_state === 'readonly') usbHint = ' | [警告:U盘只读且remount失败!]';
             else if (s.usb_state === 'none') usbHint = ' | [未检测到可写U盘]';
             else if (s.usb_screenshots) usbHint = ` | 截屏已存 ${s.usb_saved || 0}张`;
             else usbHint = ' | U盘日志写入中';
@@ -1538,7 +1538,7 @@ class AmapHudControlApp extends OnlineApp {
             COMP_PERF,
             `性能: 识别 ${s.vision_ms}ms(抓${s.grab_ms || 0}ms)${frameStr} | CPU ${s.cpu_pct}% | 内存 ${s.anon_mb}MB${cidStr}${hudStr}${usbHint}`
         );
-        const usbStatusMap = { writable: '可写正常', readonly: '只读损坏(需电脑修复)', none: '未插U盘' };
+        const usbStatusMap = { writable: '可写正常', readonly: '只读(开启日志/截屏后自动重挂rw)', none: '未插U盘' };
         const defaultDiag = `就绪 | 抓帧累计 ${s.frames || 0} (失败 ${s.grab_fail || 0}) | U盘:${usbStatusMap[s.usb_state] || '未知'} | 点击上方按钮可随时强制复原`;
         this._writeText(
             COMP_DIAG_INFO,

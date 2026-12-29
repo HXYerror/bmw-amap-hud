@@ -15,6 +15,7 @@ MemoryAccounting=true
 MemoryLimit=256M
 TasksMax=32
 LimitCORE=1
+Environment=XDG_RUNTIME_DIR=/run/wayland
 ExecStartPre=-/bin/systemctl --no-block stop xu-screen-capture.service
 ExecStartPre=-/bin/systemctl --no-block disable xu-screen-capture.service
 ExecStartPre=-/bin/mkdir -p /var/opt/xu-amap-hud/state /dev/shm/xu-amap-hud
