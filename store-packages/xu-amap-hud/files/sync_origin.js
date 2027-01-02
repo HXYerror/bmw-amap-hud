@@ -1,6 +1,5 @@
 'use strict';
 const fs = require('fs');
-const cp = require('child_process');
 
 const APP_ID = 'xu_amap_hud';
 const TOOL_ID = 'xu-amap-hud';
@@ -53,8 +52,8 @@ try {
     const targetSrc = usbSrc || (toolOrig && typeof toolOrig.source === 'string' && toolOrig.source.indexOf('github:') !== 0 ? toolOrig.source : null);
 
     if (targetSrc) {
-        const badApp = !appOrig || typeof appOrig !== 'object' || !appOrig.source || appOrig.source.indexOf('github:') === 0;
-        const badTool = !toolOrig || typeof toolOrig !== 'object' || !toolOrig.source || toolOrig.source.indexOf('github:') === 0;
+        const badApp = !appOrig || typeof appOrig !== 'object' || appOrig.source !== targetSrc;
+        const badTool = !toolOrig || typeof toolOrig !== 'object' || toolOrig.source !== targetSrc;
         if (badApp || badTool) {
             if (badTool) {
                 origins[TOOL_ID] = Object.assign({}, toolOrig || {}, {
@@ -63,10 +62,10 @@ try {
                 });
             }
             if (badApp) {
-                origins[APP_ID] = {
+                origins[APP_ID] = Object.assign({}, appOrig || {}, {
                     source: targetSrc,
                     requires: { 'mgu-deploy': '0.8.0', 'xu-amap-hud': '0.8.0', 'cluster-render': '0.9.0' },
-                };
+                });
             }
             const tmp = ORIGINS_FILE + '.xah.' + process.pid;
             fs.writeFileSync(tmp, JSON.stringify(origins, null, 2) + '\n', { mode: 0o600 });

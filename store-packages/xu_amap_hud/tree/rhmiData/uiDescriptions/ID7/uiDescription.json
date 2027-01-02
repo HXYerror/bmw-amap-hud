@@ -23,7 +23,7 @@
             "Focusable": { "value": 0, "type": "UInt" }
           },
           "rows": [
-            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.8.7 (自动重挂U盘读写 · 一键自检复原)", "type": "Text" } }
+            { "Text": { "value": "高德 CarPlay 抬头显示增强 v0.9.0 (根治texfat崩溃 · FIFO常驻抓屏 · 截屏日志全安全)", "type": "Text" } }
           ]
         },
         "21": {
@@ -233,6 +233,17 @@
           },
           "rows": [
             { "Text": { "value": "🔄 重启后台 HUD 守护服务 + 重连车辆总线桥接", "type": "Text" } }
+          ]
+        },
+        "39": {
+          "type": "button",
+          "name": "xahExportDiag",
+          "properties": {
+            "Visible": { "value": 1, "type": "UInt" },
+            "Focusable": { "value": 3, "type": "UInt" }
+          },
+          "rows": [
+            { "Text": { "value": "导出车机系统崩溃日志到U盘", "type": "Text" } }
           ]
         },
         "38": {

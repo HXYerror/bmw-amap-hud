@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PACK_MTIME = 1792281600
 
-HUD_VERSION = "0.8.7"
+HUD_VERSION = "0.9.0"
 HUD_TOOL_ID = "xu-amap-hud"
 HUD_APP_ID  = "xu_amap_hud"
 
@@ -159,6 +159,7 @@ def make_common_manifest_and_permissions() -> tuple[dict, dict]:
             "de.bmw.infotainment.KombiIF": "*",
             "de.bmw.infrastructure.EnvironmentalInformation": "*",
             "de.bmw.infotainment.certification.Certification": "*",
+            "de.bmw.infotainment.a4a.carplay.CarPlayManager": "*",
         },
         "services": {
             "de.bmw.infotainment.telematic.oap.AppStatus": {
@@ -492,9 +493,9 @@ def build_oap_app_package(
     return {
         "id": app_id,
         "kind": "app",
-        "title": zh_title,
+        "title": en_title,
         "author": "Xu",
-        "description": zh_desc,
+        "description": en_desc,
         "version": version,
         "build": "unit",
         "icon": icon_name,

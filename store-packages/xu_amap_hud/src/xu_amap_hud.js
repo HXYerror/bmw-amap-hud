@@ -1,6 +1,6 @@
 'use strict';
 const APP_ID = 'xu_amap_hud';
-const VERSION = '0.8.7';
+const VERSION = '0.9.0';
 const fs = require('fs');
 const net = require('net');
 const OnlineApp = require('oap-sdk/src/core/OnlineApp.js');
@@ -26,9 +26,10 @@ const COMP_DEBUG_LOG   = 'xahDebugLog';
 const COMP_STATE     = 'xahState';
 const COMP_LIVE      = 'xahLive';
 const COMP_PERF      = 'xahPerf';
-const COMP_SELF_HEAL = 'xahSelfHeal';
-const COMP_RESTART   = 'xahRestartSvc';
-const COMP_DIAG_INFO = 'xahDiagInfo';
+const COMP_SELF_HEAL   = 'xahSelfHeal';
+const COMP_RESTART     = 'xahRestartSvc';
+const COMP_EXPORT_DIAG = 'xahExportDiag';
+const COMP_DIAG_INFO   = 'xahDiagInfo';
 const COMP_POS_HEAD  = 'xahPosHeader';
 const COMP_POS_INFO  = 'xahPosInfo';
 const COMP_MOVE_UP   = 'xahMoveUp';
@@ -247,6 +248,8 @@ class AmapHudControlApp extends OnlineApp {
         this._lastGPushMs = 0;
         this._probeCount = 0;
         this._speedHeartbeat = null;
+        this._carplayFront = null;        // null = unknown (fail-open), true = PROJECTED (CarPlay in front), false = NATIVE (BMW UI / 360 cam)
+        this._carplayGateReady = false;
 
         // Ambient Light Traffic-Light & Overspeed Sync Controller:
         //   Supports BOTH BMW iDrive 7 BDC_BODY3 (`ComfortFunctionIuK.ambientLightInteriorColour` / `statusAmbientLightInteriorColour`)
@@ -281,6 +284,7 @@ class AmapHudControlApp extends OnlineApp {
         // Keep persistent IPC socket + BMW SOME/IP speed subscription active in background on autostart!
         this._openSocket();
         this._startSomeipSpeedWatch();
+        this._startCarPlayScreenGate();
         this.registerActive().catch(() => {});
 
         if (!this.rhmiApplication) {
@@ -379,6 +383,9 @@ class AmapHudControlApp extends OnlineApp {
             if (this._someipActive && this._lastSpeedKmh >= 0) {
                 this._lastSpeedPushMs = Date.now();
                 this._sendCmd({ cmd: 'car_speed', kmh: this._lastSpeedKmh });
+            }
+            if (this._carplayGateReady && this._carplayFront !== null) {
+                this._sendCmd({ cmd: 'carplay_screen', front: this._carplayFront ? 1 : 0 });
             }
             if (this._lastRpm >= 0 || this._lastGear || this._lastThrottlePct >= 0 || this._autoHoldActive ||
                 this._lastOilTempC > -100 || this._lastCoolantTempC > -100 ||
@@ -901,6 +908,45 @@ class AmapHudControlApp extends OnlineApp {
         });
     }
 
+    _startCarPlayScreenGate() {
+        // Subscribe to BMW `de.bmw.infotainment.a4a.carplay.CarPlayManager` (`CarPlayManagerInst1` = 128) `onScreenChange`!
+        // Fail-open by design:
+        //   - Until `onScreenChange` delivers `NATIVE` or `PROJECTED`, `_carplayFront` stays `null` (daemon grabs normally).
+        //   - Once `NATIVE` (1) arrives (BMW menu / 360 camera / Home), daemon stops calling `winston-grabber` (0 Hz -> zero Weston load!).
+        //   - The instant `PROJECTED` (0) arrives (user enters CarPlay), daemon immediately resumes grabbing!
+        if (!someipBuilders || typeof someipBuilders.buildTypedProxy !== 'function') return;
+
+        const pushScreen = (ownerRaw) => {
+            const o = (ownerRaw && typeof ownerRaw === 'object') ? ownerRaw.screenOwner : ownerRaw;
+            let front = null;
+            if (o === 'PROJECTED' || o === 0) front = true;
+            else if (o === 'NATIVE' || o === 1) front = false;
+            if (front === null) return;
+            this._carplayGateReady = true;
+            if (this._carplayFront !== front) {
+                this._carplayFront = front;
+                this._sendCmd({ cmd: 'carplay_screen', front: front ? 1 : 0 });
+            }
+        };
+
+        let cpPx = null;
+        Promise.resolve()
+            .then(() => someipBuilders.buildTypedProxy('de.bmw.infotainment.a4a.carplay.CarPlayManager', 'CarPlayManagerInst1'))
+            .then((p) => { cpPx = p; return cpPx.init(); })
+            .then(() => cpPx.waitUntilAvailable())
+            .then(() => {
+                this._extraProxies.push(cpPx);
+                const ev = cpPx.onScreenChange;
+                if (ev && typeof ev.subscribe === 'function') {
+                    return Promise.resolve().then(() => ev.subscribe(pushScreen));
+                }
+                return null;
+            })
+            .catch(() => {
+                if (cpPx && cpPx.shutdown) Promise.resolve(cpPx.shutdown()).catch(() => {});
+            });
+    }
+
     _startAmbientLightBridge() {
         if (!someipBuilders || typeof someipBuilders.buildTypedProxy !== 'function') return;
 
@@ -1185,7 +1231,7 @@ class AmapHudControlApp extends OnlineApp {
         const names = [
             COMP_HEADER, COMP_ENABLE, COMP_TURN, COMP_LIGHT, COMP_CAM, COMP_OVERSPEED, COMP_TACH, COMP_PEDALS, COMP_TEMPS, COMP_AMBIENT, COMP_SCREENSHOTS, COMP_DEBUG_LOG,
             COMP_STATE, COMP_LIVE, COMP_PERF,
-            COMP_SELF_HEAL, COMP_RESTART, COMP_DIAG_INFO,
+            COMP_SELF_HEAL, COMP_RESTART, COMP_EXPORT_DIAG, COMP_DIAG_INFO,
             COMP_POS_HEAD, COMP_POS_INFO, COMP_MOVE_UP, COMP_MOVE_DOWN, COMP_MOVE_LEFT, COMP_MOVE_RIGHT, COMP_MOVE_RESET,
             COMP_HINT
         ];
@@ -1260,6 +1306,19 @@ class AmapHudControlApp extends OnlineApp {
                 // Socket activation (`xu-amap-hud.socket`) starts `xu-amap-hud.service` automatically on connect!
                 this._closeSocket();
                 this._openSocket();
+            }
+        });
+
+        this._bind(COMP_EXPORT_DIAG, () => {
+            this._written = {};
+            this._localDiagMsg = '正在导出车机系统崩溃日志到U盘 (约3-6秒)...';
+            this._render();
+            if (!this._sock || this._sock.destroyed) {
+                this._closeSocket();
+                this._openSocket();
+                setTimeout(() => this._sendCmd({ cmd: 'export_diag' }), 250);
+            } else {
+                this._sendCmd({ cmd: 'export_diag' });
             }
         });
 
@@ -1468,7 +1527,7 @@ class AmapHudControlApp extends OnlineApp {
         const s = this._daemonStatus;
         const online = !!s;
 
-        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.8.7 (自动重挂U盘读写 · 一键自检复原)');
+        this._writeText(COMP_HEADER, '高德 CarPlay 抬头显示增强 v0.9.0 (根治texfat崩溃 · FIFO常驻抓屏 · 截屏日志全安全)');
         this._setSelected(COMP_ENABLE,      online ? !!s.enabled : true);
         this._setSelected(COMP_TURN,        online ? !!s.show_turn : true);
         this._setSelected(COMP_LIGHT,       online ? !!s.show_light : true);
@@ -1539,7 +1598,9 @@ class AmapHudControlApp extends OnlineApp {
             `性能: 识别 ${s.vision_ms}ms(抓${s.grab_ms || 0}ms)${frameStr} | CPU ${s.cpu_pct}% | 内存 ${s.anon_mb}MB${cidStr}${hudStr}${usbHint}`
         );
         const usbStatusMap = { writable: '可写正常', readonly: '只读(开启日志/截屏后自动重挂rw)', none: '未插U盘' };
-        const defaultDiag = `就绪 | 抓帧累计 ${s.frames || 0} (失败 ${s.grab_fail || 0}) | U盘:${usbStatusMap[s.usb_state] || '未知'} | 点击上方按钮可随时强制复原`;
+        const gateMap = { open: 'CarPlay前台', native_paused: '宝马界面(0Hz省电)', unknown: '待命' };
+        const gateStr = s.cp_gate ? ` | 门控:${gateMap[s.cp_gate] || s.cp_gate}` : '';
+        const defaultDiag = `就绪 | 抓帧 ${s.frames || 0}(败${s.grab_fail || 0})${gateStr} | U盘:${usbStatusMap[s.usb_state] || '未知'}`;
         this._writeText(
             COMP_DIAG_INFO,
             `自检报告: ${this._localDiagMsg || s.diag || defaultDiag}`

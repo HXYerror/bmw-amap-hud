@@ -30,6 +30,7 @@
 #include <deque>
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <poll.h>
 #include <spawn.h>
@@ -79,11 +80,11 @@ struct DaemonConfig {
     bool showPedals = true;
     bool showTemps = true;
     bool ambientSync = true;
-    bool usbScreenshots = false; // Built-in 1fps USB frame recorder (default OFF -> ZERO USB I/O & ZERO extra grabber!)
+    bool usbScreenshots = false; // Built-in 0.5fps USB frame recorder (default OFF -> ZERO USB I/O & ZERO extra grabber!)
     bool debugLog = false;       // Diagnostic log to USB (default OFF)
     int offsetX = 0;
     int offsetY = 0;
-    int captureFps = 4;
+    int captureFps = 2;          // Safe 2fps (500ms) default: halves Weston lock duty while keeping 1Hz countdowns smooth!
 };
 
 // Simple JSON parser/writer for `/var/opt/xu-amap-hud/state/config.json` and HMI control commands
@@ -139,8 +140,8 @@ void loadConfig(const std::string& path, DaemonConfig& cfg) {
     cfg.debugLog           = (schemaVer >= 3) ? getJsonBool(s, "debug_log", false) : false;
     cfg.offsetX            = std::clamp(getJsonInt(s, "offset_x", cfg.offsetX), -180, 180);
     cfg.offsetY            = std::clamp(getJsonInt(s, "offset_y", cfg.offsetY), -120, 120);
-    cfg.captureFps         = std::clamp(getJsonInt(s, "fps", cfg.captureFps), 2, 8);
-    if (schemaVer < 3) {
+    cfg.captureFps         = (schemaVer >= 4) ? std::clamp(getJsonInt(s, "fps", 2), 1, 3) : 2;
+    if (schemaVer < 4) {
         saveConfig(path, cfg);
     }
 }
@@ -151,7 +152,7 @@ void saveConfig(const std::string& path, const DaemonConfig& cfg) {
     if (!f) return;
     std::fprintf(
         f,
-        "{\n  \"schema_ver\": 3,\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
+        "{\n  \"schema_ver\": 4,\n  \"enabled\": %s,\n  \"show_turn\": %s,\n  \"show_light\": %s,\n  \"show_cam\": %s,\n"
         "  \"show_overspeed\": %s,\n  \"show_tach\": %s,\n  \"show_pedals\": %s,\n  \"show_temps\": %s,\n  \"ambient_sync\": %s,\n  \"usb_screenshots\": %s,\n  \"debug_log\": %s,\n  \"offset_x\": %d,\n  \"offset_y\": %d,\n  \"fps\": %d\n}\n",
         cfg.enabled ? "true" : "false",
         cfg.showTurnAndLanes ? "true" : "false",
@@ -257,7 +258,14 @@ private:
     std::deque<std::pair<int64_t, double>> hist_;
 };
 
-// Persistent low-latency raw frame stream from `winston-grabber`
+// Persistent low-latency raw frame stream from `winston-grabber`:
+// - Primary mode (`fifo-stream`, proven on BMW MGU by `JustAnotherPU/waze-hud`):
+//   Spawns ONE persistent `/usr/bin/winston-grabber --screen=center --geometry=WxH --fps=2 --num-frames=0 --pipeline=rgb,file /dev/shm/xu-amap-hud/frame.fifo`
+//   so Wayland/Weston connects ONCE per CarPlay session instead of 13,000+ one-shot spawns!
+//   Automatically stops the child process whenever `CarPlayManager` reports BMW native UI / 360 camera (`0 Hz`),
+//   and drains frames in a dedicated non-blocking reader thread so the FIFO NEVER stalls `winston-grabber`.
+// - Automatic fallback (`shm-oneshot`): if FIFO mode fails to produce frames twice on an exotic firmware build,
+//   transparently falls back to safe 2fps one-shot `snap.rgb` capture.
 class GrabberStream {
 public:
     static constexpr int kW = 1920;
@@ -265,40 +273,59 @@ public:
 
     ~GrabberStream() { stop(); }
 
-    pid_t childPid() const { return -1; }
-    const char* modeName() const { return "shm-oneshot"; }
-    int detectedBpp() const { return bpp_; }
-    int detectedRawW() const { return rawW_; }
-    int detectedRawH() const { return rawH_; }
+    pid_t childPid() const { return fifoChildPid_.load(std::memory_order_relaxed); }
+    const char* modeName() const { return useOneshotFallback_.load(std::memory_order_relaxed) ? "shm-oneshot" : "fifo-stream"; }
+    int detectedBpp() const { return bpp_.load(std::memory_order_relaxed); }
+    int detectedRawW() const { return rawW_.load(std::memory_order_relaxed); }
+    int detectedRawH() const { return rawH_.load(std::memory_order_relaxed); }
     bool detectedSwap() const { return true; }
-    uint64_t grabFailCount() const { return totalFail_; }
-    int64_t lastGrabMs() const { return lastGrabElapsedMs_; }
+    uint64_t grabFailCount() const { return totalFail_.load(std::memory_order_relaxed); }
+    int64_t lastGrabMs() const { return lastGrabElapsedMs_.load(std::memory_order_relaxed); }
+    uint64_t fifoStartsCount() const { return fifoStarts_.load(std::memory_order_relaxed); }
 
     void resetCountersAndBackoff() {
         consecutiveFail_ = 0;
         lastShmGrabMs_ = 0;
-        lastGrabElapsedMs_ = 0;
+        lastGrabElapsedMs_.store(0, std::memory_order_relaxed);
+        fifoConsecFail_.store(0, std::memory_order_relaxed);
+        useOneshotFallback_.store(false, std::memory_order_relaxed);
+        fifoNextRetryMs_.store(0, std::memory_order_relaxed);
         ::unlink("/dev/shm/xu-amap-hud/snap.rgb");
     }
 
     // Immediate on-demand diagnostic probe for the One-Click Self-Check & Repair button!
     bool grabImmediateDiag(std::vector<uint8_t>& outRgba1920, int64_t& outElapsedMs) {
+        // If persistent FIFO already has a very fresh frame (< 1.5s), return it immediately without spawning a 2nd grabber!
+        {
+            std::lock_guard<std::mutex> lk(fifoMu_);
+            int64_t now = monoMs();
+            if (!fifoLatestRgba_.empty() && fifoLatestMs_ > 0 && (now - fifoLatestMs_) <= 1500) {
+                outRgba1920 = fifoLatestRgba_;
+                outElapsedMs = lastGrabElapsedMs_.load(std::memory_order_relaxed);
+                return true;
+            }
+        }
+        // Otherwise stop any stalled FIFO child first (guarantee single winston-grabber owner!) and do one-shot probe.
+        stopFifo();
         int64_t g0 = monoMs();
         bool ok = grabSingleShmRgb(outRgba1920);
         int64_t g1 = monoMs();
         outElapsedMs = g1 - g0;
-        lastGrabElapsedMs_ = outElapsedMs;
+        lastGrabElapsedMs_.store(outElapsedMs, std::memory_order_relaxed);
         lastShmGrabMs_ = g1;
         if (ok) {
             consecutiveFail_ = 0;
+            geomProbed_ = true;
         } else {
             consecutiveFail_++;
-            totalFail_++;
+            totalFail_.fetch_add(1, std::memory_order_relaxed);
         }
         return ok;
     }
 
+    // Cleanly stop persistent FIFO grabber (e.g., when CarPlay gate pauses on BMW native UI / 360 camera, or HUD disabled)
     void stop() {
+        stopFifo();
         ::unlink("/dev/shm/xu-amap-hud/snap.rgb");
     }
 
@@ -350,49 +377,277 @@ public:
         }
     }
 
-    // One-shot SHM capture (`winston-grabber -s center /dev/shm/xu-amap-hud/snap.rgb`):
-    // - SINGLE owner of `winston-grabber` on the entire head unit (no second capture daemon ever exists!).
-    // - ZERO persistent FIFO pipe -> `winston-grabber` NEVER blocks in `write()` holding a Weston DRM/Wayland buffer!
-    // - Adaptive load-aware backoff: backs off automatically if Weston surface grab takes > 180ms (e.g. RVC 360 camera switch).
+    // Non-blocking frame poller:
+    // - Uses ONE persistent `winston-grabber --num-frames=0 --pipeline=rgb,file` FIFO stream (single Wayland connection).
+    // - Automatically falls back to safe one-shot SHM mode if FIFO mode is rejected by firmware.
     bool pollFrame(int fps, bool activeNavScene, bool lowSpeedReverseHint, std::vector<uint8_t>& outRgba1920, int64_t nowMs) {
-        int effectiveFps = activeNavScene ? std::clamp(fps, 2, 4) : 1;
-        int intervalMs = activeNavScene ? std::max(250, 1000 / std::max(1, effectiveFps)) : 1100;
         if (lowSpeedReverseHint) {
-            // Gentle 1.5s probe during low-speed Reverse (`R`) / 360 camera:
-            // keeps Weston ~99% idle so APIX3 `NO SIGNAL` is impossible, while NEVER stopping Amap frame capture!
-            intervalMs = std::max(intervalMs, 1500);
+            // During low-speed Reverse (`R`) / 360 camera, stop persistent FIFO completely so Weston is 100% idle!
+            stopFifo();
+            return false;
         }
-        if (lastGrabElapsedMs_ > 320) {
-            intervalMs = std::max(intervalMs, 1500); // Weston busy (e.g. camera / resolution transition) -> yield 1.5s!
-        } else if (lastGrabElapsedMs_ > 180) {
-            intervalMs = std::max(intervalMs, 750);
+        if (!useOneshotFallback_.load(std::memory_order_relaxed)) {
+            int wantFps = std::clamp(fps, 1, 3);
+            if (!geomProbed_) {
+                // Single one-shot probe at startup to auto-detect exact CID resolution (`1920x720`, `1440x540`, `1280x480`) & bpp!
+                if (nowMs - lastShmGrabMs_ < 800) return false;
+                int64_t g0 = monoMs();
+                bool ok = grabSingleShmRgb(outRgba1920);
+                int64_t g1 = monoMs();
+                lastGrabElapsedMs_.store(g1 - g0, std::memory_order_relaxed);
+                lastShmGrabMs_ = g1;
+                if (ok) {
+                    geomProbed_ = true;
+                    consecutiveFail_ = 0;
+                    ensureFifoRunning(wantFps);
+                    return true;
+                }
+                consecutiveFail_++;
+                totalFail_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            ensureFifoRunning(wantFps);
+            std::lock_guard<std::mutex> lk(fifoMu_);
+            if (fifoSeq_ != lastConsumedSeq_ && !fifoLatestRgba_.empty()) {
+                outRgba1920 = fifoLatestRgba_;
+                lastConsumedSeq_ = fifoSeq_;
+                framesRead_++;
+                return true;
+            }
+            return false;
+        }
+
+        // Fallback one-shot SHM path (only if FIFO mode failed twice on this firmware)
+        int effectiveFps = activeNavScene ? std::clamp(fps, 1, 3) : 1;
+        int intervalMs = activeNavScene ? std::max(500, 1000 / std::max(1, effectiveFps)) : 1200;
+        if (lastGrabElapsedMs_.load(std::memory_order_relaxed) > 220) {
+            intervalMs = std::max(intervalMs, 1800);
+        } else if (lastGrabElapsedMs_.load(std::memory_order_relaxed) > 120) {
+            intervalMs = std::max(intervalMs, 1000);
         }
         if (consecutiveFail_ >= 2) {
-            intervalMs = std::max(intervalMs, 2000); // gentle backoff if Weston display is blank/transitioning
+            intervalMs = std::max(intervalMs, 2500);
         }
         if (nowMs - lastShmGrabMs_ < intervalMs) return false;
         int64_t g0 = monoMs();
         bool ok = grabSingleShmRgb(outRgba1920);
         int64_t g1 = monoMs();
-        lastGrabElapsedMs_ = g1 - g0;
-        lastShmGrabMs_ = g1; // Measure rest gap strictly AFTER `winston-grabber` exits so Weston always breathes!
+        lastGrabElapsedMs_.store(g1 - g0, std::memory_order_relaxed);
+        lastShmGrabMs_ = g1;
         if (ok) {
             consecutiveFail_ = 0;
         } else {
             consecutiveFail_++;
-            totalFail_++;
+            totalFail_.fetch_add(1, std::memory_order_relaxed);
         }
         return ok;
     }
 
 private:
+    void ensureFifoRunning(int wantFps) {
+        if (fifoThread_.joinable()) {
+            if (fifoWantFps_.load(std::memory_order_relaxed) == wantFps) return;
+            stopFifo();
+        }
+        fifoWantFps_.store(wantFps, std::memory_order_relaxed);
+        fifoStop_.store(false, std::memory_order_relaxed);
+        fifoThread_ = std::thread([this]() { fifoWorkerLoop(); });
+    }
+
+    void stopFifo() {
+        fifoStop_.store(true, std::memory_order_relaxed);
+        pid_t p = fifoChildPid_.load(std::memory_order_relaxed);
+        if (p > 0) {
+            ::kill(-p, SIGTERM);
+        }
+        if (fifoThread_.joinable()) {
+            fifoThread_.join();
+        }
+        fifoChildPid_.store(-1, std::memory_order_relaxed);
+        ::unlink("/dev/shm/xu-amap-hud/frame.fifo");
+    }
+
+    void reapChild(pid_t pid, bool sendKill) {
+        if (pid <= 0) return;
+        if (sendKill) ::kill(-pid, SIGTERM);
+        int st = 0;
+        for (int i = 0; i < 20; ++i) {
+            if (::waitpid(pid, &st, WNOHANG) == pid) return;
+            ::usleep(50000);
+        }
+        ::kill(-pid, SIGKILL);
+        ::waitpid(pid, &st, 0);
+    }
+
+    void fifoWorkerLoop() {
+        const char* fifoPath = "/dev/shm/xu-amap-hud/frame.fifo";
+        const int capW = rawW_.load(std::memory_order_relaxed);
+        const int capH = rawH_.load(std::memory_order_relaxed);
+        const int capBpp = bpp_.load(std::memory_order_relaxed);
+        const size_t frameBytes = (size_t)capW * (size_t)capH * (size_t)capBpp;
+        std::vector<uint8_t> rawFrame(frameBytes);
+        std::vector<uint8_t> rgbaTmp;
+        std::vector<uint8_t> normTmp;
+        int backoffMs = 2000;
+
+        while (!fifoStop_.load(std::memory_order_relaxed)) {
+            int64_t now = monoMs();
+            if (now < fifoNextRetryMs_.load(std::memory_order_relaxed)) {
+                ::usleep(100000);
+                continue;
+            }
+            ::mkdir("/dev/shm/xu-amap-hud", 0755);
+            ::unlink(fifoPath);
+            if (::mkfifo(fifoPath, 0600) != 0) {
+                fifoNextRetryMs_.store(monoMs() + 3000, std::memory_order_relaxed);
+                continue;
+            }
+            // Hold FIFO open `O_RDWR | O_CLOEXEC` (exact pattern proven in `JustAnotherPU/waze-hud`):
+            // open never blocks, and child death is detected cleanly by `waitpid`, not spurious EOF.
+            int rfd = ::open(fifoPath, O_RDWR | O_CLOEXEC);
+            if (rfd < 0) {
+                ::unlink(fifoPath);
+                fifoNextRetryMs_.store(monoMs() + 3000, std::memory_order_relaxed);
+                continue;
+            }
+
+            char arg0[] = "winston-grabber";
+            char argScr[] = "--screen=center";
+            char argGeo[40];
+            char argFps[24];
+            char argNum[] = "--num-frames=0";
+            char argPipe[] = "--pipeline=rgb,file";
+            char argOut[64];
+            std::snprintf(argGeo, sizeof(argGeo), "--geometry=%dx%d", capW, capH);
+            std::snprintf(argFps, sizeof(argFps), "--fps=%d", fifoWantFps_.load(std::memory_order_relaxed));
+            std::snprintf(argOut, sizeof(argOut), "%s", fifoPath);
+            char* argvSpawn[] = {arg0, argScr, argGeo, argFps, argNum, argPipe, argOut, nullptr};
+
+            posix_spawn_file_actions_t fa;
+            posix_spawnattr_t attr;
+            if (::posix_spawn_file_actions_init(&fa) != 0) {
+                ::close(rfd);
+                ::unlink(fifoPath);
+                fifoNextRetryMs_.store(monoMs() + 3000, std::memory_order_relaxed);
+                continue;
+            }
+            if (::posix_spawnattr_init(&attr) != 0) {
+                ::posix_spawn_file_actions_destroy(&fa);
+                ::close(rfd);
+                ::unlink(fifoPath);
+                fifoNextRetryMs_.store(monoMs() + 3000, std::memory_order_relaxed);
+                continue;
+            }
+            for (int fd = 0; fd < 3; ++fd) {
+                ::posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", O_RDWR, 0);
+            }
+            sigset_t emptyMask;
+            sigemptyset(&emptyMask);
+            ::posix_spawnattr_setsigmask(&attr, &emptyMask);
+            ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK);
+            ::posix_spawnattr_setpgroup(&attr, 0);
+
+            pid_t pid = -1;
+            int rc = ::posix_spawn(&pid, "/usr/bin/winston-grabber", &fa, &attr, argvSpawn, environ);
+            ::posix_spawn_file_actions_destroy(&fa);
+            ::posix_spawnattr_destroy(&attr);
+            if (rc != 0 || pid <= 0) {
+                ::close(rfd);
+                ::unlink(fifoPath);
+                totalFail_.fetch_add(1, std::memory_order_relaxed);
+                fifoNextRetryMs_.store(monoMs() + backoffMs, std::memory_order_relaxed);
+                backoffMs = std::min(backoffMs * 2, 15000);
+                continue;
+            }
+
+            fifoChildPid_.store(pid, std::memory_order_relaxed);
+            fifoStarts_.fetch_add(1, std::memory_order_relaxed);
+
+            size_t got = 0;
+            bool gotAnyFrameThisRun = false;
+            int64_t frameStartMs = monoMs();
+            int64_t lastDataMs = frameStartMs;
+
+            while (!fifoStop_.load(std::memory_order_relaxed)) {
+                struct pollfd pfd{rfd, POLLIN, 0};
+                int pr = ::poll(&pfd, 1, 400);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr == 0) {
+                    int st = 0;
+                    if (::waitpid(pid, &st, WNOHANG) == pid) {
+                        pid = -1;
+                        break;
+                    }
+                    // Stall guard: if no bytes arrive for 5s on first start (or 10s mid-stream), restart cleanly
+                    int64_t idleMs = monoMs() - lastDataMs;
+                    if ((!gotAnyFrameThisRun && idleMs > 5000) || (gotAnyFrameThisRun && idleMs > 10000)) {
+                        break;
+                    }
+                    continue;
+                }
+                if (got == 0) frameStartMs = monoMs();
+                ssize_t n = ::read(rfd, rawFrame.data() + got, frameBytes - got);
+                if (n <= 0) {
+                    if (n < 0 && errno == EINTR) continue;
+                    break;
+                }
+                got += (size_t)n;
+                lastDataMs = monoMs();
+                if (got < frameBytes) continue;
+
+                // Full frame assembled!
+                got = 0;
+                gotAnyFrameThisRun = true;
+                backoffMs = 2000;
+                fifoConsecFail_.store(0, std::memory_order_relaxed);
+                int64_t doneMs = monoMs();
+                lastGrabElapsedMs_.store(std::max<int64_t>(1, doneMs - frameStartMs), std::memory_order_relaxed);
+
+                const bool swapRB = (capBpp == 4);
+                if (capW == kW && capH == kH) {
+                    convertRawToRgba(rawFrame.data(), kW, kH, capBpp, swapRB, rgbaTmp);
+                    std::lock_guard<std::mutex> lk(fifoMu_);
+                    fifoLatestRgba_.swap(rgbaTmp);
+                    fifoLatestMs_ = doneMs;
+                    fifoSeq_++;
+                } else {
+                    convertRawToRgba(rawFrame.data(), capW, capH, capBpp, swapRB, rgbaTmp);
+                    AmapVisionDetector::normalizeRgbaTo1920x720(rgbaTmp.data(), capW, capH, normTmp);
+                    std::lock_guard<std::mutex> lk(fifoMu_);
+                    fifoLatestRgba_.swap(normTmp);
+                    fifoLatestMs_ = doneMs;
+                    fifoSeq_++;
+                }
+            }
+
+            ::close(rfd);
+            fifoChildPid_.store(-1, std::memory_order_relaxed);
+            if (pid > 0) reapChild(pid, true);
+            ::unlink(fifoPath);
+
+            if (!fifoStop_.load(std::memory_order_relaxed)) {
+                totalFail_.fetch_add(1, std::memory_order_relaxed);
+                if (!gotAnyFrameThisRun) {
+                    if (fifoConsecFail_.fetch_add(1, std::memory_order_relaxed) + 1 >= 2) {
+                        // Firmware rejected persistent FIFO args -> transparently fall back to safe one-shot SHM!
+                        useOneshotFallback_.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                fifoNextRetryMs_.store(monoMs() + backoffMs, std::memory_order_relaxed);
+                backoffMs = std::min(backoffMs * 2, 15000);
+            }
+        }
+    }
+
     bool grabSingleShmRgb(std::vector<uint8_t>& outRgba) {
         ::mkdir("/dev/shm/xu-amap-hud", 0755);
         const char* shmFile = "/dev/shm/xu-amap-hud/snap.rgb";
         ::unlink(shmFile);
 
-        // Use `posix_spawn` (vfork+exec under glibc, ZERO page-table copy & ZERO multithreaded `fork()` lock hazards!)
-        // `XDG_RUNTIME_DIR=/run/wayland` is set once in `main()` and `xu-amap-hud.service`.
         posix_spawn_file_actions_t fa;
         posix_spawnattr_t attr;
         if (::posix_spawn_file_actions_init(&fa) != 0) return false;
@@ -420,8 +675,6 @@ private:
 
         int st = 0;
         int waitedMs = 0;
-        // Real-car `metrics.csv` shows cold-boot / high-load `winston-grabber` occasionally takes `1250..1600ms` (`loadavg > 7`):
-        // allow up to `2200ms` so transient load spikes never prematurely `SIGKILL` a valid frame grab!
         while (waitedMs < 2200) {
             pid_t r = ::waitpid(c, &st, WNOHANG);
             if (r == c) break;
@@ -450,9 +703,9 @@ private:
             return false;
         }
 
-        rawW_ = srcW;
-        rawH_ = srcH;
-        bpp_ = detectedBpp;
+        rawW_.store(srcW, std::memory_order_relaxed);
+        rawH_.store(srcH, std::memory_order_relaxed);
+        bpp_.store(detectedBpp, std::memory_order_relaxed);
         rawBuf_.resize((size_t)sb.st_size);
         FILE* f = std::fopen(shmFile, "rb");
         if (!f) {
@@ -461,15 +714,12 @@ private:
         }
         size_t rd = std::fread(rawBuf_.data(), 1, rawBuf_.size(), f);
         std::fclose(f);
-        ::unlink(shmFile); // Free `/dev/shm` immediately — zero lingering 5.5 MB duplicate SHM files!
+        ::unlink(shmFile);
         if (rd != rawBuf_.size()) {
             return false;
         }
 
-        // Weston/Winston 4-byte raw surface on BMW MGU (`x86_64` little-endian DRM `XRGB8888`/`ARGB8888`)
-        // ALWAYS stores `[B, G, R, 0xFF]` in memory (`swapRB = true` when `detectedBpp == 4`) — NEVER flip or lock to false!
         const bool swapRB = (detectedBpp == 4);
-        // Native 1920x720 zero-copy fast path: identical byte-for-byte to v0.8.0!
         if (srcW == kW && srcH == kH) {
             convertRawToRgba(rawBuf_.data(), kW, kH, detectedBpp, swapRB, outRgba);
         } else {
@@ -498,23 +748,37 @@ private:
             uint32_t* d32 = reinterpret_cast<uint32_t*>(outRgba.data());
             for (size_t i = 0; i < npx; ++i) {
                 uint32_t v = s32[i];
-                // Little-endian `[B, G, R, A]` (`0xAABBGGRR`) -> `[R, G, B, 0xFF]` (`0xFFBBGGRR` swapped R<->B):
                 d32[i] = 0xFF000000u | ((v & 0x000000FFu) << 16) | (v & 0x0000FF00u) | ((v & 0x00FF0000u) >> 16);
             }
         }
     }
 
-    int rawW_ = kW;
-    int rawH_ = kH;
-    int bpp_ = 4;
+    std::atomic<int> rawW_{kW};
+    std::atomic<int> rawH_{kH};
+    std::atomic<int> bpp_{4};
     int consecutiveFail_ = 0;
-    uint64_t totalFail_ = 0;
+    std::atomic<uint64_t> totalFail_{0};
     uint64_t framesRead_ = 0;
     int64_t lastShmGrabMs_ = 0;
-    int64_t lastGrabElapsedMs_ = 0;
+    std::atomic<int64_t> lastGrabElapsedMs_{0};
     std::vector<uint8_t> rawBuf_;
     std::vector<uint8_t> srcRgbaBuf_;
     std::vector<uint8_t> rgb24Buf_;
+
+    bool geomProbed_ = false;
+    std::atomic<bool> useOneshotFallback_{false};
+    std::atomic<int> fifoConsecFail_{0};
+    std::atomic<int64_t> fifoNextRetryMs_{0};
+    std::atomic<int> fifoWantFps_{2};
+    std::atomic<bool> fifoStop_{false};
+    std::atomic<pid_t> fifoChildPid_{-1};
+    std::atomic<uint64_t> fifoStarts_{0};
+    std::thread fifoThread_;
+    std::mutex fifoMu_;
+    std::vector<uint8_t> fifoLatestRgba_;
+    int64_t fifoLatestMs_ = 0;
+    uint64_t fifoSeq_ = 0;
+    uint64_t lastConsumedSeq_ = 0;
 };
 
 // Attempt `/bin/mount -o remount,rw <mp>` when BMW MGU's udisks mounts a USB stick read-only by default!
@@ -574,7 +838,8 @@ bool tryRemountUsbRw(const std::string& mp) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-// Real write probe (creates + unlinks tiny temp file) because `access(W_OK)` alone can be fooled on root/FUSE mounts
+// Real write probe (creates + unlinks tiny temp file) — ONLY used on explicit remount/first-discovery,
+// NEVER called in the 2-second status heartbeat!
 bool probeDirWritable(const std::string& dir) {
     std::string probe = dir + "/.xah_rw_probe";
     int fd = ::open(probe.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -584,16 +849,70 @@ bool probeDirWritable(const std::string& dir) {
     return true;
 }
 
+// Fast read-only check against `/proc/mounts` to see if `mp` is mounted `rw` (ZERO USB disk I/O!).
+// Decodes `\040` space escapes used by `/proc/mounts` so USB volume labels containing spaces work too.
+bool isMountRwFast(const std::string& mp) {
+    FILE* f = std::fopen("/proc/mounts", "rb");
+    if (!f) return false;
+    char line[1024];
+    bool rw = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        char dev[256] = {}, mnt[256] = {}, fstype[64] = {}, opts[256] = {};
+        if (std::sscanf(line, "%255s %255s %63s %255s", dev, mnt, fstype, opts) == 4) {
+            std::string decodedMnt;
+            decodedMnt.reserve(std::strlen(mnt));
+            for (size_t i = 0; mnt[i]; ++i) {
+                if (mnt[i] == '\\' && mnt[i + 1] == '0' && mnt[i + 2] == '4' && mnt[i + 3] == '0') {
+                    decodedMnt.push_back(' ');
+                    i += 3;
+                } else {
+                    decodedMnt.push_back(mnt[i]);
+                }
+            }
+            if (mp == decodedMnt) {
+                if (std::strncmp(opts, "rw,", 3) == 0 || std::strcmp(opts, "rw") == 0 || std::strstr(opts, ",rw,")) {
+                    rw = true;
+                }
+                break;
+            }
+        }
+    }
+    std::fclose(f);
+    return rw;
+}
+
+// Global mutex serializing ALL `texfat` USB disk operations across threads so two threads NEVER contend on
+// `texfat`'s superblock/directory `rwsem` lock simultaneously!
+std::mutex gUsbTexfatMu;
+
 // Locate writable `/media/<LABEL>/bmw_captures` USB directory (returns empty if no writable USB stick is mounted).
-// When `allowRemount == true` (ONLY when user explicitly enabled `usbScreenshots` or `debugLog`!),
-// automatically runs `/bin/mount -o remount,rw /media/<LABEL>` if BMW MGU udisks mounted the USB stick read-only!
-// Also sets `outUsbState` to `"writable"`, `"readonly"`, or `"none"` so the HMI shows the exact truth!
+// - When `allowRemount == false` (main thread status polling!): performs ZERO file create/unlink I/O on USB!
+//   Only inspects `/media` + `/proc/mounts` (`isMountRwFast`) so the main HUD thread can NEVER block in `texfat`!
+// - When `allowRemount == true` (worker threads only!): caches verified writable dir for 15s and only probes/remounts
+//   on cache miss or mount change, eliminating thousands of redundant `.xah_rw_probe` create+unlink cycles on `texfat`.
 std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr, bool allowRemount = false) {
     if (outUsbState) *outUsbState = "none";
+
+    // Fast path for worker threads: reuse verified writable path for 15s as long as `/proc/mounts` still shows `rw`
+    static std::mutex cacheMu;
+    static std::string cachedRoot;
+    static std::string cachedDir;
+    static int64_t cachedAtMs = 0;
+    if (allowRemount) {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        int64_t now = monoMs();
+        if (!cachedDir.empty() && (now - cachedAtMs) < 15000 && isMountRwFast(cachedRoot) && ::access(cachedDir.c_str(), W_OK) == 0) {
+            if (outUsbState) *outUsbState = "writable";
+            return cachedDir;
+        }
+    }
+
     DIR* md = ::opendir("/media");
     if (!md) return {};
     std::string usbDir;
+    std::string usbRoot;
     std::string fallbackDir;
+    std::string fallbackRoot;
     bool sawAnyDir = false;
     bool sawReadOnly = false;
     while (struct dirent* de = ::readdir(md)) {
@@ -603,13 +922,12 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr, bool a
         if (::stat(root.c_str(), &rsb) != 0 || !S_ISDIR(rsb.st_mode)) continue;
         sawAnyDir = true;
 
-        bool rootWritable = (::access(root.c_str(), W_OK) == 0) &&
-                            (!allowRemount || probeDirWritable(root));
-        if (!rootWritable && allowRemount) {
+        bool rootRw = isMountRwFast(root);
+        if (!rootRw && allowRemount) {
             tryRemountUsbRw(root);
-            rootWritable = (::access(root.c_str(), W_OK) == 0) && probeDirWritable(root);
+            rootRw = isMountRwFast(root);
         }
-        if (!rootWritable) {
+        if (!rootRw) {
             sawReadOnly = true;
             continue;
         }
@@ -620,13 +938,17 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr, bool a
                                 (!allowRemount || probeDirWritable(cand));
             if (candWritable) {
                 usbDir = cand;
+                usbRoot = root;
                 break;
             } else {
                 sawReadOnly = true;
                 continue;
             }
         }
-        if (fallbackDir.empty()) fallbackDir = cand;
+        if (fallbackDir.empty()) {
+            fallbackDir = cand;
+            fallbackRoot = root;
+        }
     }
     ::closedir(md);
     if (usbDir.empty() && !fallbackDir.empty() && allowRemount) {
@@ -634,12 +956,19 @@ std::string findMountedUsbCapturesDir(const char** outUsbState = nullptr, bool a
         struct stat sb{};
         if (::stat(fallbackDir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && probeDirWritable(fallbackDir)) {
             usbDir = fallbackDir;
+            usbRoot = fallbackRoot;
         } else if (sawAnyDir) {
             sawReadOnly = true;
         }
     }
+    if (allowRemount && !usbDir.empty()) {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        cachedRoot = usbRoot;
+        cachedDir = usbDir;
+        cachedAtMs = monoMs();
+    }
     if (outUsbState) {
-        if (!usbDir.empty()) *outUsbState = "writable";
+        if (!usbDir.empty() || (!allowRemount && !fallbackDir.empty())) *outUsbState = "writable";
         else if (sawReadOnly) *outUsbState = "readonly";
         else *outUsbState = "none";
     }
@@ -694,7 +1023,8 @@ public:
     }
 
     bool tryEnqueueFrame(GrabberStream& grabber, const uint8_t* rgba1920, int64_t nowMs) {
-        if (!rgba1920 || (nowMs - lastEnqueueMs_) < 1000) return false;
+        // Limit optional debug screenshots to 0.5fps (1 frame / 2s) so USB `texfat` I/O never competes with Weston!
+        if (!rgba1920 || (nowMs - lastEnqueueMs_) < 2000) return false;
         if (!worker_.joinable()) {
             setEnabled(true);
         }
@@ -742,6 +1072,7 @@ private:
     }
 
     void writeOneJpgToUsb(const std::vector<uint8_t>& jpg) {
+        std::lock_guard<std::mutex> usbLk(gUsbTexfatMu);
         std::string usbCaptures = findMountedUsbCapturesDir(nullptr, true);
         if (usbCaptures.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -791,22 +1122,18 @@ private:
                       tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                       tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (long long)msPart);
 
-        std::string tmpPath = curSession + "/_capturing_tmp.jpg";
+        // Write DIRECTLY to unique `dstPath` (ZERO `rename()`, ZERO overwrite, ZERO `fsync()`!):
+        // BMW MGU's proprietary `texfat` kernel driver panics (`invalid opcode` in `exfat_shrink_allocation`)
+        // on `rename()` overwrites and stalls in `exfat_create_helper` on redundant temp+rename cycles.
         std::string dstPath = curSession + fname;
-        if (FILE* f = std::fopen(tmpPath.c_str(), "wbe")) {
+        if (FILE* f = std::fopen(dstPath.c_str(), "wbe")) {
             size_t wr = std::fwrite(jpg.data(), 1, jpg.size(), f);
             std::fflush(f);
-            // Safe worker-thread `fsync` BEFORE rename: runs 100% on the background thread (main HUD & Weston loop
-            // drops frames via `busy_` without blocking a single microsecond!), preventing 0-byte truncated JPEGs
-            // and ExFAT dirty bits when the car powers off!
-            ::fsync(::fileno(f));
             std::fclose(f);
-            if (wr == jpg.size() && ::rename(tmpPath.c_str(), dstPath.c_str()) == 0) {
+            if (wr == jpg.size()) {
                 std::lock_guard<std::mutex> lk(mu_);
                 savedFrames_++;
                 savedAtomic_.store(savedFrames_, std::memory_order_relaxed);
-            } else {
-                ::unlink(tmpPath.c_str());
             }
         }
     }
@@ -822,6 +1149,312 @@ private:
     int64_t lastEnqueueMs_ = 0;
     std::thread worker_;
 };
+
+// Non-blocking Async USB Diagnostic / Telemetry Log Writer:
+// - Moves ALL USB file I/O (`amap_hud_debug.log`, `gforce/*.csv`, `someip_vehicle_probe.jsonl`, `someip_interfaces_mgu.json`)
+//   completely OFF the main HUD loop so `texfat` stalls can NEVER freeze HUD rendering!
+// - Zero `::fsync()` calls on `texfat`, bounded queue (`<= 32` pending chunks; drops oldest if USB stalls),
+//   and lazy thread start (0 extra threads when `debugLog == false && usbScreenshots == false`).
+class AsyncUsbLogWriter {
+public:
+    enum class Kind { DebugLog, GforceCsv, ProbeJsonl, DumpSomeipSchema };
+
+    struct Item {
+        Kind kind;
+        std::string payload;
+    };
+
+    ~AsyncUsbLogWriter() { shutdown(); }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            queue_.clear();
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = false;
+        }
+    }
+
+    void enqueue(Kind kind, std::string payload) {
+        if (!worker_.joinable()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = false;
+            worker_ = std::thread([this]() { workerLoop(); });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (queue_.size() >= 32) {
+                queue_.pop_front();
+            }
+            queue_.push_back(Item{kind, std::move(payload)});
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void workerLoop() {
+        while (true) {
+            Item item;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) break;
+                item = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            handleItem(item);
+        }
+    }
+
+    void handleItem(const Item& item) {
+        std::lock_guard<std::mutex> usbLk(gUsbTexfatMu);
+        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
+        if (usbDir.empty()) return;
+
+        if (item.kind == Kind::DebugLog) {
+            // NEVER use `rename()` overwrite rotation on BMW MGU `texfat`!
+            // Real-car `/var/opt/kerneldump/vmcore-dmesg.log` proved `SyS_rename()` over an existing 2MB file
+            // triggers a kernel panic (`invalid opcode` in `exfat_shrink_allocation [texfat]`) -> `NO SIGNAL`!
+            // Instead, create unique timestamped append-only log files inside `logs/` (0 `rename()`, 0 `unlink()`!).
+            std::string logDir = usbDir + "/logs";
+            ::mkdir(logDir.c_str(), 0755);
+            struct stat lsb{};
+            if (debugLogFile_.empty() || debugLogFile_.find(logDir) != 0 ||
+                (::stat(debugLogFile_.c_str(), &lsb) == 0 && lsb.st_size > 4 * 1024 * 1024)) {
+                std::time_t tt = std::time(nullptr);
+                struct tm tmv{};
+                ::localtime_r(&tt, &tmv);
+                char fname[96];
+                if (tmv.tm_year + 1900 >= 2024) {
+                    std::snprintf(fname, sizeof(fname), "/amap_hud_%04d%02d%02d_%02d%02d%02d.log",
+                                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                } else {
+                    std::snprintf(fname, sizeof(fname), "/amap_hud_boot_%lld.log", (long long)(monoMs() / 1000));
+                }
+                debugLogFile_ = logDir + fname;
+            }
+            if (FILE* lf = std::fopen(debugLogFile_.c_str(), "abe")) {
+                std::fwrite(item.payload.data(), 1, item.payload.size(), lf);
+                std::fflush(lf);
+                std::fclose(lf);
+            }
+        } else if (item.kind == Kind::GforceCsv) {
+            std::string gDir = usbDir + "/gforce";
+            ::mkdir(gDir.c_str(), 0755);
+            if (gforceSessionFile_.empty() || gforceSessionFile_.find(gDir) != 0) {
+                std::time_t tt = std::time(nullptr);
+                struct tm tmv{};
+                ::localtime_r(&tt, &tmv);
+                char fname[96];
+                if (tmv.tm_year + 1900 >= 2024) {
+                    std::snprintf(fname, sizeof(fname), "/gforce_%04d%02d%02d_%02d%02d%02d.csv",
+                                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+                } else {
+                    std::snprintf(fname, sizeof(fname), "/gforce_boot_%lld.csv", (long long)(monoMs() / 1000));
+                }
+                gforceSessionFile_ = gDir + fname;
+            }
+            struct stat gsb{};
+            bool writeHdr = (::stat(gforceSessionFile_.c_str(), &gsb) != 0 || gsb.st_size == 0);
+            if (!writeHdr && gsb.st_size > 32 * 1024 * 1024) {
+                gforceSessionFile_.clear();
+                return;
+            }
+            if (FILE* gf = std::fopen(gforceSessionFile_.c_str(), "abe")) {
+                if (writeHdr) {
+                    static constexpr const char* kCsvHdr =
+                        "epoch_ms,mono_ms,lat_g,lon_g,total_g,speed_kmh,rpm,gear,throttle_pct,autohold,oil_c,coolant_c\n";
+                    std::fwrite(kCsvHdr, 1, std::strlen(kCsvHdr), gf);
+                }
+                std::fwrite(item.payload.data(), 1, item.payload.size(), gf);
+                std::fflush(gf);
+                std::fclose(gf);
+            }
+        } else if (item.kind == Kind::ProbeJsonl) {
+            std::string pPath = usbDir + "/someip_vehicle_probe.jsonl";
+            struct stat psb{};
+            if (::stat(pPath.c_str(), &psb) == 0 && psb.st_size > 1024 * 1024) return;
+            if (FILE* pf = std::fopen(pPath.c_str(), "abe")) {
+                std::fprintf(pf, "%s\n", item.payload.c_str());
+                std::fflush(pf);
+                std::fclose(pf);
+            }
+        } else if (item.kind == Kind::DumpSomeipSchema) {
+            std::string dstPath = usbDir + "/someip_interfaces_mgu.json";
+            struct stat dsb{};
+            if (::stat(dstPath.c_str(), &dsb) == 0 && dsb.st_size > 1024) return;
+            FILE* sf = std::fopen("/etc/oap/someip/someip-interfaces.json", "rb");
+            if (!sf) return;
+            if (FILE* df = std::fopen(dstPath.c_str(), "wbe")) {
+                char cbuf[8192];
+                size_t n = 0;
+                while ((n = std::fread(cbuf, 1, sizeof(cbuf), sf)) > 0) {
+                    std::fwrite(cbuf, 1, n, df);
+                }
+                std::fflush(df);
+                std::fclose(df);
+            }
+            std::fclose(sf);
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::deque<Item> queue_;
+    std::string debugLogFile_;
+    std::string gforceSessionFile_;
+    std::thread worker_;
+};
+
+// Helper: execute a shell command with timeout (`timeoutMs`) redirecting stdout+stderr to `outFile` (or `/dev/null`).
+bool runShellToFile(const std::string& shellCmd, const std::string& outFile, int timeoutMs = 8000) {
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    if (::posix_spawn_file_actions_init(&fa) != 0) return false;
+    if (::posix_spawnattr_init(&attr) != 0) {
+        ::posix_spawn_file_actions_destroy(&fa);
+        return false;
+    }
+    const char* target = outFile.empty() ? "/dev/null" : outFile.c_str();
+    ::posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    ::posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    ::posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, target, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    ::posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    ::posix_spawnattr_setpgroup(&attr, 0);
+
+    char arg0[] = "sh";
+    char arg1[] = "-c";
+    std::vector<char> arg2(shellCmd.begin(), shellCmd.end());
+    arg2.push_back('\0');
+    char* argvSpawn[] = {arg0, arg1, arg2.data(), nullptr};
+
+    pid_t pid = -1;
+    int rc = ::posix_spawn(&pid, "/bin/sh", &fa, &attr, argvSpawn, environ);
+    ::posix_spawn_file_actions_destroy(&fa);
+    ::posix_spawnattr_destroy(&attr);
+    if (rc != 0 || pid <= 0) return false;
+
+    int st = 0;
+    int waited = 0;
+    while (waited < timeoutMs) {
+        if (::waitpid(pid, &st, WNOHANG) == pid) {
+            return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        }
+        ::usleep(20000);
+        waited += 20;
+    }
+    ::kill(-pid, SIGKILL);
+    ::waitpid(pid, &st, 0);
+    return false;
+}
+
+// One-click MGU Crash/Reset Diagnostic Exporter:
+// - Exports `journalctl`, `dmesg`, `winston`/`carplay`/`recmgr`/`texfat` errors,
+//   `/var/opt/kerneldump/vmcore-dmesg.log`, `recmgr_stats.db`, `coredumps`, and `resetcount`
+//   onto `/media/<USB>/bmw_captures/mgu_diag_YYYYMMDD_HHMMSS/`.
+std::string exportMguCrashDiagToUsb() {
+    // Locate writable USB stick (auto-remount rw on demand, serialized under `gUsbTexfatMu`)
+    const char* usbSt = "none";
+    std::string usbDir;
+    {
+        std::lock_guard<std::mutex> usbLk(gUsbTexfatMu);
+        usbDir = findMountedUsbCapturesDir(&usbSt, true);
+    }
+    if (usbDir.empty()) {
+        return std::string("导出失败: 未检测到可写U盘 (状态=") + usbSt + ")";
+    }
+
+    std::time_t tt = std::time(nullptr);
+    struct tm tmv{};
+    ::localtime_r(&tt, &tmv);
+    char dname[96];
+    if (tmv.tm_year + 1900 >= 2024) {
+        std::snprintf(dname, sizeof(dname), "/mgu_diag_%04d%02d%02d_%02d%02d%02d",
+                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    } else {
+        std::snprintf(dname, sizeof(dname), "/mgu_diag_boot_%lld", (long long)(monoMs() / 1000));
+    }
+    std::string outDir = usbDir + dname;
+    if (::mkdir(outDir.c_str(), 0755) != 0 && errno != EEXIST) {
+        return "导出失败: 无法在U盘创建诊断目录";
+    }
+
+    // 3. Collect MGU system crash/reset evidence (bounded timeouts so it always finishes in ~3-6s)
+    runShellToFile(
+        "echo '=== DATE & UPTIME ==='; date; uptime; uname -a; "
+        "echo '=== MEMORY ==='; free -m; "
+        "echo '=== MOUNTS ==='; mount | grep -E 'media|texfat|exfat|vfat|var/opt| / '; "
+        "echo '=== DF ==='; df -h; "
+        "echo '=== LEGACY CHECK ==='; ls -la /etc/systemd/system/multi-user.target.wants/*xu* /var/opt/xu-* 2>&1; "
+        "echo '=== SYSTEMD FAILED ==='; systemctl --failed --no-pager 2>&1; "
+        "echo '=== JOURNAL BOOTS ==='; journalctl --list-boots --no-pager 2>&1; "
+        "echo '=== CRASH / VAR / RUN FILES ==='; ls -la /var/log /var/opt /var/core /tmp /run/cluster-render 2>&1",
+        outDir + "/01_system_overview.txt", 6000);
+
+    runShellToFile(
+        "dmesg -T 2>/dev/null || dmesg 2>&1 | tail -n 1500",
+        outDir + "/02_dmesg.txt", 6000);
+
+    runShellToFile(
+        "for b in -1 -2 -3 -4 -5; do "
+        "  echo \"================ BOOT $b ================\"; "
+        "  journalctl -b $b --no-pager -n 1200 2>&1; "
+        "done",
+        outDir + "/03_journal_prev_5_boots.txt", 14000);
+
+    runShellToFile(
+        "journalctl -b 0 --no-pager -n 2000 2>&1",
+        outDir + "/04_journal_curr_boot.txt", 8000);
+
+    runShellToFile(
+        "journalctl --no-pager -u winston.service -u carplay.service -u cluster-render.service -u xu-amap-hud.service -n 2500 2>&1",
+        outDir + "/05_journal_display_services.txt", 10000);
+
+    runShellToFile(
+        "(journalctl --no-pager -p err..emerg -n 1500 2>&1; "
+        " echo '=== GREP RESET/WATCHDOG/WINSTON/TEXFAT ==='; "
+        " journalctl --no-pager -n 10000 2>&1 | grep -iE 'no.?signal|watchdog|recmgr|reset|panic|oops|oom|segfault|core.?dump|texfat|exfat|winston|apix|drm|i915|hung_task' | tail -n 1000)",
+        outDir + "/06_errors_and_resets.txt", 12000);
+
+    runShellToFile(
+        "echo '=== /var/opt/kerneldump ==='; ls -la /var/opt/kerneldump 2>&1; "
+        "echo '=== /var/opt/public/os/graphics/resetcount ==='; ls -la /var/opt/public/os/graphics/resetcount 2>&1; cat /var/opt/public/os/graphics/resetcount 2>&1; echo ''; "
+        "echo '=== /var/opt/public/sin/crashhandler/coredumps ==='; ls -lat /var/opt/public/sin/crashhandler/coredumps 2>&1 | head -n 100; "
+        "echo '=== /var/opt/mgu-deploy/*.json ==='; "
+        "for jf in /var/opt/mgu-deploy/recmgr-at-boot.json /var/opt/mgu-deploy/crash-names.json /var/opt/mgu-deploy/recmgr-names.json /var/opt/mgu-deploy/recmgr-seen.json; do "
+        "  if [ -f \"$jf\" ]; then echo \"--- $jf ---\"; cat \"$jf\" 2>&1; echo ''; fi; "
+        "done",
+        outDir + "/07_crash_archives_summary.txt", 8000);
+
+    runShellToFile(
+        "if [ -f /var/opt/kerneldump/vmcore-dmesg.log ]; then "
+        "  ls -la /var/opt/kerneldump/vmcore-dmesg.log; "
+        "  echo '=== TAIL 1500 OF vmcore-dmesg.log ==='; "
+        "  tail -n 1500 /var/opt/kerneldump/vmcore-dmesg.log 2>&1; "
+        "else echo 'No /var/opt/kerneldump/vmcore-dmesg.log'; fi",
+        outDir + "/08_vmcore_dmesg.txt", 8000);
+
+    runShellToFile(
+        "if [ -f /var/opt/public/sin/recmgr/recmgr_stats.db ]; then "
+        "  cp /var/opt/public/sin/recmgr/recmgr_stats.db \"" + outDir + "/09_recmgr_stats.db\" 2>&1; "
+        "  ls -la \"" + outDir + "/09_recmgr_stats.db\" 2>&1; "
+        "else echo 'No recmgr_stats.db'; fi; "
+        "if [ -d /var/opt/public/sin/recmgr ]; then ls -la /var/opt/public/sin/recmgr 2>&1; fi",
+        outDir + "/09_recmgr_copy_status.txt", 8000);
+
+    runShellToFile("sync", "", 5000);
+
+    return std::string("导出成功 -> U盘 bmw_captures") + dname;
+}
 
 // Lookup group GID directly from `/etc/group` (avoids glibc NSS `getgrnam` dlopen in static binaries!)
 int lookupGroupGid(const char* groupName) {
@@ -975,7 +1608,7 @@ int main(int argc, char** argv) {
     ::signal(SIGPIPE, SIG_IGN);
     // Set `XDG_RUNTIME_DIR` ONCE at single-threaded startup (NEVER call `setenv()` after `fork()`!)
     ::setenv("XDG_RUNTIME_DIR", "/run/wayland", 1);
-    if (::nice(10) < 0) {}
+    if (::nice(15) < 0) {}
 
     std::string configPath = "/var/opt/xu-amap-hud/state/config.json";
     std::string renderSock = "/dev/shm/cluster-render/render.sock";
@@ -995,6 +1628,13 @@ int main(int argc, char** argv) {
     ClusterRenderClient hudClient(renderSock, "xu_amap_hud");
     GrabberStream grabber;
     AsyncUsbScreenshotWriter usbScreenWriter;
+    AsyncUsbLogWriter usbLogWriter;
+    struct DiagExportState {
+        std::atomic<bool> running{false};
+        std::mutex mu;
+        std::string report;
+    };
+    auto diagExportState = std::make_shared<DiagExportState>();
     ResourceGuard guard;
     ControlServer ctl;
     ctl.openServer("/dev/shm/xu-amap-hud", "/dev/shm/xu-amap-hud/ctl.sock");
@@ -1016,6 +1656,11 @@ int main(int argc, char** argv) {
     int64_t lastFlashTickMs = 0;
     int64_t lastWatchdogMs = 0;
     int64_t lastValidFrameMs = 0;
+    // Fail-open CarPlay foreground gate (`CarPlayManager.onScreenChange`):
+    //   -1 = unknown (grab normally), 1 = PROJECTED (CarPlay in front -> grab), 0 = NATIVE (BMW UI / 360 cam -> 0 Hz pause!)
+    //   Auto-expires back to fail-open (`-1`) if HMI heartbeat stops for > 10s so it can NEVER get stuck paused!
+    int carplayFrontState = -1;
+    int64_t carplayFrontMs = 0;
     int liveSomeipSpeedKmh = -1;
     int64_t liveSomeipSpeedMs = 0;
     int liveSomeipRpm = -1;
@@ -1041,7 +1686,6 @@ int main(int argc, char** argv) {
     // Buffered USB G-Force Telemetry Logger (`/media/<USB>/bmw_captures/gforce/gforce_YYYYMMDD_HHMMSS.csv`)
     //   - Zero eMMC flash writes (only flushes when `/media/<USB>` is mounted!)
     //   - Batches 5Hz driving samples in RAM (`gforceCsvBuf`, flushed every 3s) so USB I/O is negligible.
-    std::string gforceSessionFile;
     std::string gforceCsvBuf;
     gforceCsvBuf.reserve(8192);
     int64_t lastGforceSampleMs = 0;
@@ -1062,80 +1706,43 @@ int main(int argc, char** argv) {
 
     auto maybeDumpSomeipInterfacesToUsb = [&]() {
         if (!cfg.debugLog || dumpedSomeipIfDb) return;
-        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
-        if (usbDir.empty()) return;
-        // Copy MGU's official SOME/IP interface schema (`/etc/oap/someip/someip-interfaces.json`) once onto USB
-        // ONLY when user explicitly turns `debugLog` ON!
-        std::string dstPath = usbDir + "/someip_interfaces_mgu.json";
-        struct stat dsb{};
-        if (::stat(dstPath.c_str(), &dsb) == 0 && dsb.st_size > 1024) {
-            dumpedSomeipIfDb = true;
-            return;
-        }
-        FILE* sf = std::fopen("/etc/oap/someip/someip-interfaces.json", "rb");
-        if (!sf) {
-            dumpedSomeipIfDb = true;
-            return;
-        }
-        FILE* df = std::fopen(dstPath.c_str(), "wbe");
-        if (df) {
-            char cbuf[8192];
-            size_t n = 0;
-            while ((n = std::fread(cbuf, 1, sizeof(cbuf), sf)) > 0) {
-                std::fwrite(cbuf, 1, n, df);
-            }
-            std::fflush(df);
-            std::fclose(df);
-        }
-        std::fclose(sf);
         dumpedSomeipIfDb = true;
+        usbLogWriter.enqueue(AsyncUsbLogWriter::Kind::DumpSomeipSchema, {});
     };
 
     auto appendProbeToUsb = [&](const std::string& rawJsonLine) {
         if (!cfg.debugLog) return;
-        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
-        if (usbDir.empty()) return;
-        std::string pPath = usbDir + "/someip_vehicle_probe.jsonl";
-        struct stat psb{};
-        if (::stat(pPath.c_str(), &psb) == 0 && psb.st_size > 1024 * 1024) return;
-        FILE* pf = std::fopen(pPath.c_str(), "abe");
-        if (!pf) return;
-        std::fprintf(pf, "%s\n", rawJsonLine.c_str());
-        std::fflush(pf);
-        std::fclose(pf);
+        usbLogWriter.enqueue(AsyncUsbLogWriter::Kind::ProbeJsonl, rawJsonLine);
     };
 
     auto appendUsbDiagLog = [&](const std::string& statusJson) {
-        std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
-        if (usbDir.empty()) return;
-
-        std::string logPath = usbDir + "/amap_hud_debug.log";
-        struct stat lsb{};
-        if (::stat(logPath.c_str(), &lsb) == 0 && lsb.st_size > 2 * 1024 * 1024) {
-            ::rename((logPath + ".1").c_str(), (logPath + ".2").c_str());
-            ::rename(logPath.c_str(), (logPath + ".1").c_str());
-        }
-        FILE* lf = std::fopen(logPath.c_str(), "abe");
-        if (!lf) return;
         std::time_t wtt = std::time(nullptr);
         struct tm wtm{};
         ::localtime_r(&wtt, &wtm);
-        std::fprintf(lf, "[%04d-%02d-%02d %02d:%02d:%02d | %lld] bpp=%d swap=%d layer=%s | %s\n",
-                     wtm.tm_year + 1900, wtm.tm_mon + 1, wtm.tm_mday,
-                     wtm.tm_hour, wtm.tm_min, wtm.tm_sec,
-                     (long long)monoMs(), grabber.detectedBpp(), grabber.detectedSwap() ? 1 : 0,
-                     hudClient.layerState().c_str(), statusJson.c_str());
-        FILE* cf = std::fopen("/run/cluster-render/status.txt", "rb");
-        if (cf) {
-            char sbuf[1024];
+        char hdr[256];
+        int hn = std::snprintf(
+            hdr, sizeof(hdr),
+            "[%04d-%02d-%02d %02d:%02d:%02d | %lld] bpp=%d swap=%d layer=%s starts=%llu | ",
+            wtm.tm_year + 1900, wtm.tm_mon + 1, wtm.tm_mday,
+            wtm.tm_hour, wtm.tm_min, wtm.tm_sec,
+            (long long)monoMs(), grabber.detectedBpp(), grabber.detectedSwap() ? 1 : 0,
+            hudClient.layerState().c_str(), (unsigned long long)grabber.fifoStartsCount()
+        );
+        std::string line;
+        line.reserve((size_t)std::max(0, hn) + statusJson.size() + 512);
+        if (hn > 0) line.append(hdr, (size_t)hn);
+        line.append(statusJson);
+        line.push_back('\n');
+        if (FILE* cf = std::fopen("/run/cluster-render/status.txt", "rb")) {
+            char sbuf[512];
             size_t n = std::fread(sbuf, 1, sizeof(sbuf) - 1, cf);
             sbuf[n] = '\0';
             std::fclose(cf);
-            std::fprintf(lf, "  [cr-status] %.420s\n", sbuf);
+            line.append("  [cr-status] ");
+            line.append(sbuf, std::min<size_t>(n, 420));
+            line.push_back('\n');
         }
-        std::fflush(lf);
-        ::fsync(::fileno(lf));
-        std::fclose(lf);
+        usbLogWriter.enqueue(AsyncUsbLogWriter::Kind::DebugLog, std::move(line));
     };
 
     auto getFreshSomeipSpeed = [&](int64_t nowMs) -> int {
@@ -1219,46 +1826,9 @@ int main(int argc, char** argv) {
 
         if (!gforceCsvBuf.empty() && (forceFlush || (nowMs - lastGforceFlushMs) >= 3000 || gforceCsvBuf.size() >= 4096)) {
             lastGforceFlushMs = nowMs;
-            std::string usbDir = findMountedUsbCapturesDir(nullptr, true);
-            if (usbDir.empty()) {
-                // No USB stick inserted: cap ring buffer so RAM never grows, never touch eMMC!
-                if (gforceCsvBuf.size() > 16384) gforceCsvBuf.erase(0, gforceCsvBuf.size() - 8192);
-                return;
-            }
-            std::string gDir = usbDir + "/gforce";
-            ::mkdir(gDir.c_str(), 0755);
-            if (gforceSessionFile.empty() || gforceSessionFile.find(gDir) != 0) {
-                std::time_t tt = std::time(nullptr);
-                struct tm tmv{};
-                ::localtime_r(&tt, &tmv);
-                char fname[96];
-                if (tmv.tm_year + 1900 >= 2024) {
-                    std::snprintf(fname, sizeof(fname), "/gforce_%04d%02d%02d_%02d%02d%02d.csv",
-                                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-                } else {
-                    std::snprintf(fname, sizeof(fname), "/gforce_boot_%lld.csv", (long long)(nowMs / 1000));
-                }
-                gforceSessionFile = gDir + fname;
-            }
-            struct stat gsb{};
-            bool writeHdr = (::stat(gforceSessionFile.c_str(), &gsb) != 0 || gsb.st_size == 0);
-            if (!writeHdr && gsb.st_size > 32 * 1024 * 1024) {
-                gforceSessionFile.clear(); // Rotate cleanly if single session exceeds 32 MB
-                return;
-            }
-            if (FILE* gf = std::fopen(gforceSessionFile.c_str(), "abe")) {
-                if (writeHdr) {
-                    static constexpr const char* kCsvHdr =
-                        "epoch_ms,mono_ms,lat_g,lon_g,total_g,speed_kmh,rpm,gear,throttle_pct,autohold,oil_c,coolant_c\n";
-                    std::fwrite(kCsvHdr, 1, std::strlen(kCsvHdr), gf);
-                }
-                std::fwrite(gforceCsvBuf.data(), 1, gforceCsvBuf.size(), gf);
-                std::fflush(gf);
-                ::fsync(::fileno(gf));
-                std::fclose(gf);
-                gforceCsvBuf.clear();
-            }
+            usbLogWriter.enqueue(AsyncUsbLogWriter::Kind::GforceCsv, std::move(gforceCsvBuf));
+            gforceCsvBuf.clear();
+            gforceCsvBuf.reserve(8192);
         }
     };
 
@@ -1297,7 +1867,13 @@ int main(int argc, char** argv) {
             else if (c != '\n' && c != '\r' && c != '\\') safeSavedAmb.push_back(c);
         }
         const char* usbState = "none";
-        findMountedUsbCapturesDir(&usbState, cfg.usbScreenshots || cfg.debugLog);
+        // Pure read-only `/proc/mounts` check on main thread -> ZERO `texfat` file create/unlink I/O!
+        findMountedUsbCapturesDir(&usbState, false);
+        int64_t curNowMs = monoMs();
+        const char* cpGateStr = "unknown";
+        if (carplayFrontMs > 0 && (curNowMs - carplayFrontMs) <= 10000) {
+            cpGateStr = (carplayFrontState == 0) ? "native_paused" : "open";
+        }
         std::string safeDiag;
         for (char c : lastDiagReport) {
             if (c == '"' || c == '\\') safeDiag.push_back(' ');
@@ -1306,9 +1882,9 @@ int main(int argc, char** argv) {
         char buf[3072];
         std::snprintf(
             buf, sizeof(buf),
-            "{\"ev\":\"status\",\"version\":\"0.8.7\",\"enabled\":%s,\"show_turn\":%s,"
+            "{\"ev\":\"status\",\"version\":\"0.9.0\",\"enabled\":%s,\"show_turn\":%s,"
             "\"show_light\":%s,\"show_cam\":%s,\"show_overspeed\":%s,\"show_tach\":%s,\"show_pedals\":%s,\"show_temps\":%s,"
-            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"usb_state\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
+            "\"ambient_sync\":%s,\"ambient_state\":\"%s\",\"saved_ambient\":\"%s\",\"usb_screenshots\":%s,\"usb_saved\":%llu,\"usb_state\":\"%s\",\"cp_gate\":\"%s\",\"debug_log\":%s,\"offset_x\":%d,\"offset_y\":%d,\"fps\":%d,"
             "\"capture_mode\":\"%s\",\"cid_res\":\"%dx%d\",\"hud_res\":\"%dx%d\",\"hud_backend\":\"%s\",\"hud_connected\":%s,\"hud_target\":\"%s\",\"hud_layer\":\"%s\","
             "\"scene\":\"%s\",\"turn_dist\":%d,\"lights\":\"%s\",\"cam_limit\":%d,\"cam_dist\":%d,"
             "\"int_active\":%s,\"int_avg\":%d,\"int_rem\":%d,\"ball_over\":%s,"
@@ -1329,6 +1905,7 @@ int main(int argc, char** argv) {
             cfg.usbScreenshots ? "true" : "false",
             (unsigned long long)usbScreenWriter.savedCount(),
             usbState,
+            cpGateStr,
             cfg.debugLog ? "true" : "false",
             cfg.offsetX, cfg.offsetY, cfg.captureFps,
             grabber.modeName(),
@@ -1400,6 +1977,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "Memory leak restart: RssAnon %.1f MB > 180 MB\n", health.selfAnonMb);
                     maybeSampleAndFlushGforceUsb(monoMs(), true);
                     usbScreenWriter.shutdown();
+                    usbLogWriter.shutdown();
                     hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
                     grabber.stop();
                     return 1; // systemd `Restart=on-failure` restarts cleanly in 4s!
@@ -1575,14 +2153,35 @@ int main(int argc, char** argv) {
             } else if (cmd == "demo") {
                 demoUntilMs = now + 15000;
                 ctl.broadcast(buildStatusJson());
+            } else if (cmd == "carplay_screen") {
+                int fr = getJsonInt(line, "front", -1);
+                if (fr == 0 || fr == 1) {
+                    bool changed = (carplayFrontState != fr);
+                    carplayFrontState = fr;
+                    carplayFrontMs = now;
+                    if (changed && fr == 0 && hudState.visible) {
+                        // Switched to BMW Native UI / 360 camera -> immediately clear Amap overlay while keeping RPM/Gear Zone C!
+                        tracker.reset();
+                        hudState = {};
+                        lastTurn = {};
+                        lastTurnLanes = {};
+                        fillFreshPowertrain(hudState, now);
+                        powertrainChanged = true;
+                    } else if (changed && fr == 1) {
+                        // Returned to CarPlay -> reset grabber backoff so the very first frame is captured immediately!
+                        grabber.resetCountersAndBackoff();
+                    }
+                }
             } else if (cmd == "self_heal") {
                 // One-Click Self-Check & State Recovery:
-                // 1) Force enable HUD & clear all transient/stuck latches (`lowMemPaused`, reverse hint, tracker, grabber backoff)
+                // 1) Force enable HUD & clear all transient/stuck latches (`lowMemPaused`, reverse hint, CarPlay gate, tracker, grabber backoff)
                 cfg.enabled = true;
                 cfgDirty = true;
                 lowMemPaused = false;
                 anonBreachStreak = 0;
                 liveReverseEnteredMs = 0;
+                carplayFrontState = -1;
+                carplayFrontMs = 0;
                 if (liveSomeipGear[0] == 'R') liveSomeipGear[0] = '\0';
                 grabber.resetCountersAndBackoff();
                 tracker.reset();
@@ -1609,7 +2208,7 @@ int main(int argc, char** argv) {
                     probeScene = sn[(int)lastRaw.mode];
                 }
                 const char* usbSt = "none";
-                findMountedUsbCapturesDir(&usbSt, cfg.usbScreenshots || cfg.debugLog);
+                findMountedUsbCapturesDir(&usbSt, false);
                 const char* usbCn = (std::strcmp(usbSt, "writable") == 0) ? "可写正常"
                                   : (std::strcmp(usbSt, "readonly") == 0)
                                       ? ((cfg.usbScreenshots || cfg.debugLog) ? "只读且remount失败" : "只读(开日志/截屏后自动重挂)")
@@ -1618,10 +2217,10 @@ int main(int argc, char** argv) {
                 std::time_t tnow = std::time(nullptr);
                 struct tm tmv{};
                 ::localtime_r(&tnow, &tmv);
-                char dmsg[320];
+                char dmsg[384];
                 std::snprintf(
                     dmsg, sizeof(dmsg),
-                    "[%02d:%02d:%02d 自检复原完成] 抓屏:%s(%dx%d %lldms) | 识别:%s(%.2fms) | HUD层:%s | U盘:%s",
+                    "[%02d:%02d:%02d 自检完成] 抓屏:%s(%dx%d %lldms) | 识别:%s(%.2fms) | HUD:%s | U盘:%s",
                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
                     grabOk ? "正常" : "失败",
                     grabber.detectedRawW(), grabber.detectedRawH(), (long long)probeMs,
@@ -1635,6 +2234,22 @@ int main(int argc, char** argv) {
                     appendUsbDiagLog(buildStatusJson());
                 }
                 ctl.broadcast(buildStatusJson());
+            } else if (cmd == "export_diag") {
+                if (diagExportState->running.exchange(true)) {
+                    lastDiagReport = "正在后台导出车机系统崩溃日志到U盘，请稍候...";
+                    ctl.broadcast(buildStatusJson());
+                } else {
+                    lastDiagReport = "正在导出车机系统崩溃日志到U盘 (约3-6秒)...";
+                    ctl.broadcast(buildStatusJson());
+                    std::thread([diagExportState]() {
+                        std::string msg = exportMguCrashDiagToUsb();
+                        {
+                            std::lock_guard<std::mutex> lk(diagExportState->mu);
+                            diagExportState->report = std::move(msg);
+                        }
+                        diagExportState->running.store(false);
+                    }).detach();
+                }
             } else if (cmd == "restart_service") {
                 // Hard Daemon Process Restart:
                 // Flush state & logs, broadcast notice, and exit cleanly; systemd (`Restart=always`, `RestartSec=2` +
@@ -1665,9 +2280,25 @@ int main(int argc, char** argv) {
             ctl.broadcast(buildStatusJson());
         }
 
+        // Pick up completed async crash-log export result without blocking the main loop
+        {
+            std::string doneMsg;
+            {
+                std::lock_guard<std::mutex> lk(diagExportState->mu);
+                if (!diagExportState->report.empty()) {
+                    doneMsg.swap(diagExportState->report);
+                }
+            }
+            if (!doneMsg.empty()) {
+                lastDiagReport = std::move(doneMsg);
+                ctl.broadcast(buildStatusJson());
+            }
+        }
+
         if (restartRequestedAtMs > 0 && (monoMs() - restartRequestedAtMs) >= 120) {
             maybeSampleAndFlushGforceUsb(monoMs(), true);
             usbScreenWriter.shutdown();
+            usbLogWriter.shutdown();
             hudClient.updateHudLayer(false, nullptr, curHudW, curHudH);
             grabber.stop();
             return 1; // Triggers systemd `Restart=always` clean respawn!
@@ -1691,16 +2322,23 @@ int main(int argc, char** argv) {
         }
 
         // 3. Poll non-blocking one-shot SHM frame:
-        //    NEVER disable or wipe `hudState` based on SOME/IP gear signals (360 camera / BMW native screens naturally
-        //    return `SceneMode::NotAmap` on the very next frame anyway, so Amap vision can NEVER get stuck on a stale `R` flag!).
+        //    - When `CarPlayManager.onScreenChange` reports BMW Native UI (`carplayFrontState == 0`, fresh within 10s),
+        //      pause `winston-grabber` completely (0 Hz -> zero Weston load during BMW menus / 360 camera!).
+        //    - Fail-open: if HMI isn't sending `carplay_screen` or >10s stale, grab normally so Amap is never blocked!
         int extSpeed = getFreshSomeipSpeed(now);
         bool activeNavScene = (hudState.mode == SceneMode::AmapNavigating || hudState.mode == SceneMode::AmapCruise);
+        bool carplayGatePaused = (carplayFrontState == 0 && carplayFrontMs > 0 && (now - carplayFrontMs) <= 10000);
+        if (carplayGatePaused) {
+            grabber.stop(); // Stop persistent FIFO child completely during BMW native UI / 360 camera (0 Hz)!
+        }
         bool lowSpeedReverseHint = (liveSomeipGear[0] == 'R' &&
                                     (now - liveSomeipGearMs) <= 6000 &&
                                     (liveReverseEnteredMs > 0 && (now - liveReverseEnteredMs) <= 15000) &&
                                     (extSpeed < 0 || extSpeed <= 12));
         uint64_t prevFailCnt = grabber.grabFailCount();
-        bool gotNewFrame = grabber.pollFrame(cfg.captureFps, activeNavScene, lowSpeedReverseHint, rgba1920, now);
+        bool gotNewFrame = carplayGatePaused
+            ? false
+            : grabber.pollFrame(cfg.captureFps, activeNavScene, lowSpeedReverseHint, rgba1920, now);
         bool needHudRender = false;
 
         if (!gotNewFrame && grabber.grabFailCount() > prevFailCnt &&
@@ -1879,6 +2517,7 @@ int main(int argc, char** argv) {
 
     maybeSampleAndFlushGforceUsb(monoMs(), true);
     usbScreenWriter.shutdown();
+    usbLogWriter.shutdown();
     hudClient.updateHudLayer(false, nullptr, hudClient.hudWidth(), hudClient.hudHeight());
     grabber.stop();
     return 0;
